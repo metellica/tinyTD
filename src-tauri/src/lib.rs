@@ -966,31 +966,29 @@ fn data_dir(state: State<AppData>) -> R<String> {
     Ok(state.dir.to_string_lossy().into_owned())
 }
 
+// 异步执行：macOS 上会等待 `open` 退出，避免阻塞主线程
 #[tauri::command]
-fn open_data_dir(state: State<AppData>) -> R<()> {
-    spawn_opener(&state.dir.to_string_lossy());
-    Ok(())
+async fn open_data_dir(state: State<'_, AppData>) -> R<()> {
+    spawn_opener(&state.dir.to_string_lossy())
 }
 
 /// 用系统默认浏览器打开笔记里的链接（仅 http/https/mailto）
 #[tauri::command]
-fn open_link(url: String) -> R<()> {
+async fn open_link(url: String) -> R<()> {
     let lower = url.to_ascii_lowercase();
     let ok = ["http://", "https://", "mailto:"].iter().any(|p| lower.starts_with(p))
         && !url.chars().any(|c| c.is_whitespace() || c.is_control() || c == '"');
     if !ok {
         return Err("参数无效".into());
     }
-    spawn_opener(&url);
-    Ok(())
+    spawn_opener(&url)
 }
 
 /// 用系统默认看图程序打开笔记图片（`<编号>/<文件名>`）
 #[tauri::command]
-fn open_note_image(state: State<AppData>, rel: String) -> R<()> {
+async fn open_note_image(state: State<'_, AppData>, rel: String) -> R<()> {
     let path = note_image_path(&state.dir, &rel).ok_or("参数无效")?;
-    spawn_opener(&path.to_string_lossy());
-    Ok(())
+    spawn_opener(&path.to_string_lossy())
 }
 
 /// 在独立窗口打开笔记（每篇笔记一个窗口，已打开则切过去）。
@@ -1047,15 +1045,35 @@ fn focus_note_window(app: AppHandle, key: String, stamp: bool) -> bool {
     true
 }
 
-fn spawn_opener(target: &str) {
-    let opener = if cfg!(windows) {
-        "explorer"
-    } else if cfg!(target_os = "macos") {
-        "open"
-    } else {
-        "xdg-open"
-    };
-    let _ = std::process::Command::new(opener).arg(target).spawn();
+/// 用系统默认程序打开目录 / 文件 / 链接，失败时返回错误供前端提示。
+/// macOS 从 Finder 启动时 PATH 很精简，用绝对路径并检查退出码，避免静默失败
+#[cfg(target_os = "macos")]
+fn spawn_opener(target: &str) -> R<()> {
+    use std::process::{Command, Stdio};
+    let out = Command::new("/usr/bin/open")
+        .arg(target)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("打开失败：{e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "打开失败：{}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn spawn_opener(target: &str) -> R<()> {
+    use std::process::{Command, Stdio};
+    let opener = if cfg!(windows) { "explorer" } else { "xdg-open" };
+    Command::new(opener)
+        .arg(target)
+        .stdin(Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("打开失败：{e}"))
 }
 
 // ---------- 入口 ----------
@@ -1091,7 +1109,25 @@ fn dir_writable(dir: &Path) -> bool {
     }
 }
 
+/// macOS 上仅 `hide()` 不会移除 Dock 图标，需切换激活策略：
+/// 没有可见窗口时设为 Accessory（只留菜单栏托盘），否则恢复 Regular
+#[cfg(target_os = "macos")]
+fn sync_dock(app: &AppHandle, closing: Option<&str>) {
+    let any_visible = app
+        .webview_windows()
+        .values()
+        .any(|w| Some(w.label()) != closing && w.is_visible().unwrap_or(false));
+    let policy = if any_visible {
+        tauri::ActivationPolicy::Regular
+    } else {
+        tauri::ActivationPolicy::Accessory
+    };
+    let _ = app.set_activation_policy(policy);
+}
+
 fn show_main(app: &AppHandle) {
+    #[cfg(target_os = "macos")]
+    let _ = app.set_activation_policy(tauri::ActivationPolicy::Regular);
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.unminimize();
         let _ = w.show();
@@ -1110,6 +1146,8 @@ fn dismiss_main(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         if close_action(app) == "tray" {
             let _ = w.hide();
+            #[cfg(target_os = "macos")]
+            sync_dock(app, None);
         } else {
             let _ = w.minimize();
         }
@@ -1167,6 +1205,16 @@ pub fn run() {
             }
         })
         .on_window_event(|w, e| {
+            // 主窗口已隐藏到托盘时，最后一个笔记窗口关闭后也要隐藏 Dock 图标
+            #[cfg(target_os = "macos")]
+            {
+                if let WindowEvent::Destroyed = e {
+                    if w.label() != "main" {
+                        sync_dock(w.app_handle(), Some(w.label()));
+                    }
+                    return;
+                }
+            }
             // 主窗口关闭按钮的行为由设置决定；`exit` 时连同独立笔记窗口一起退出
             if let WindowEvent::CloseRequested { api, .. } = e {
                 if w.label() != "main" {
