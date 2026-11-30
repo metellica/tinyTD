@@ -19,7 +19,7 @@ const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
 
 // 'doing' 进行中 | 'paused' 已暂停 | 'todo' 普通待办；也是列表自上而下的分组顺序
 const GROUPS = ['doing', 'paused', 'todo'];
-const statusOf = (t) => (t.doing ? 'doing' : t.spent ? 'paused' : 'todo');
+const statusOf = (t) => (t.doing ? 'doing' : t.spent != null ? 'paused' : 'todo');
 
 const $ = (id) => document.getElementById(id);
 const els = {
@@ -384,7 +384,8 @@ function metaEl(t, withCompleted) {
       tag.textContent = doingLabel(t.doing, t.spent);
     } else {
       tag.className = 'paused-tag';
-      tag.textContent = `${tr('pausedNow')} · ${tr('spentTotal')} ${durText(t.spent * 60000)}`;
+      const total = durText(t.spent * 60000);
+      tag.textContent = total ? `${tr('pausedNow')} · ${tr('spentTotal')} ${total}` : tr('pausedNow');
     }
     parts.push(tag);
   }
@@ -940,7 +941,7 @@ function hideFull() {
 function autoOpenCard(t, from, to) {
   if (!settings.auto_note) return;
   const fresh = findTask('todo', t);
-  if (!fresh || statusOf(fresh) !== to) return; // 失败或 1 分钟内的误触
+  if (!fresh || statusOf(fresh) !== to) return; // 操作失败
   if (to === 'paused') openCard('todo', fresh, { stamp: true });
   else if (from === 'paused' && fresh.has_note) openCard('todo', fresh, { focus: 'none' });
 }

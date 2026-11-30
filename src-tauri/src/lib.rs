@@ -339,13 +339,18 @@ impl ActiveLine {
         }
     }
 
-    /// 切换到 doing / paused；暂停时累计不足 1 分钟视为误触，直接回到普通待办
+    /// 切换到 doing / paused；不足 1 分钟就暂停也保持已暂停（记为 spent:0）
     fn set_status(&mut self, status: &str, now: &str) -> R<()> {
         match status {
             "doing" => {
                 self.doing.get_or_insert_with(|| now.to_string());
             }
-            "paused" => self.fold_doing(now),
+            "paused" => {
+                if self.doing.is_some() {
+                    self.fold_doing(now);
+                    self.spent.get_or_insert(0);
+                }
+            }
             _ => return Err("状态无效".into()),
         }
         Ok(())
@@ -1396,12 +1401,13 @@ mod tests {
     }
 
     #[test]
-    fn quick_pause_reverts_to_todo() {
+    fn quick_pause_stays_paused() {
         let mut l = parse_active_line("2026-11-25T16:09 写周报");
         l.set_status("doing", "2026-11-27T10:00").unwrap();
         l.set_status("paused", "2026-11-27T10:00").unwrap();
-        assert_eq!((l.doing.as_deref(), l.spent), (None, None));
-        assert_eq!(l.to_line(), "2026-11-25T16:09 写周报");
+        assert_eq!((l.doing.as_deref(), l.spent), (None, Some(0)));
+        assert_eq!(l.to_line(), "2026-11-25T16:09 写周报 spent:0");
+        assert_eq!(parse_active_line(&l.to_line()).spent, Some(0));
     }
 
     #[test]
