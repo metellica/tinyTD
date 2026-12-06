@@ -20,6 +20,8 @@ const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
 // 'doing' 进行中 | 'paused' 已暂停 | 'todo' 普通待办；也是列表自上而下的分组顺序
 const GROUPS = ['doing', 'paused', 'todo'];
 const statusOf = (t) => (t.doing ? 'doing' : t.spent != null ? 'paused' : 'todo');
+// 按行号操作时一并带上创建时间 + 文本，文件被 agent 改过、行序变了时后端据此找回同一个任务
+const ident = (t) => ({ id: t.id, created: t.created, text: t.text });
 
 const $ = (id) => document.getElementById(id);
 const els = {
@@ -48,6 +50,18 @@ const els = {
   setHotkey: $('set-hotkey'),
   hotkeyReset: $('btn-hotkey-reset'),
   setAutoNote: $('set-auto-note'),
+  setMcp: $('set-mcp'),
+  mcpHost: $('mcp-host'),
+  mcpPort: $('mcp-port'),
+  mcpKey: $('mcp-key'),
+  mcpKeyShow: $('btn-mcp-key-show'),
+  mcpKeyCopy: $('btn-mcp-key-copy'),
+  mcpKeyReset: $('btn-mcp-key-reset'),
+  mcpAllow: $('mcp-allow'),
+  mcpDot: $('mcp-dot'),
+  mcpStatus: $('mcp-status'),
+  mcpUrlCopy: $('btn-mcp-url-copy'),
+  mcpConfigCopy: $('btn-mcp-config-copy'),
   note: $('note'),
   noteClose: $('btn-note-close'),
   notePop: $('btn-note-pop'),
@@ -69,6 +83,9 @@ const ICONS = {
   popout: '<path d="M14 4h6v6"/><path d="M20 4l-8 8"/><path d="M18 14v4.5a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 4 18.5v-11A1.5 1.5 0 0 1 5.5 6H10"/>',
   inbox: '<path d="M3 13h5l1.5 3h5L16 13h5"/><path d="M5.5 5h13L21 13v5a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 18v-5z"/>',
   sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.3 5.3l1.4 1.4M17.3 17.3l1.4 1.4M5.3 18.7l1.4-1.4M17.3 6.7l1.4-1.4"/>',
+  eye: '<path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.8"/>',
+  eyeOff: '<path d="M4 4l16 16"/><path d="M10.2 5.7A9 9 0 0 1 12 5.5c6 0 9.5 6.5 9.5 6.5a16 16 0 0 1-2.9 3.6M6.5 7.3C3.9 9 2.5 12 2.5 12S6 18.5 12 18.5a8.6 8.6 0 0 0 4.4-1.2"/><path d="M10 10a2.8 2.8 0 0 0 4 4"/>',
+  refresh: '<path d="M19.5 10.5A7.5 7.5 0 0 0 6 7.2L4.5 9"/><path d="M4.5 4.5V9H9"/><path d="M4.5 13.5A7.5 7.5 0 0 0 18 16.8l1.5-1.8"/><path d="M19.5 19.5V15H15"/>',
 };
 
 function icon(name) {
@@ -350,8 +367,8 @@ function deleteBtn(scope, t) {
       state.confirmKey = '';
       closeCardOf(scope, t);
       const run = scope === 'todo'
-        ? () => invoke('remove_task', { id: t.id })
-        : () => invoke('delete_done', { id: t.id });
+        ? () => invoke('remove_task', ident(t))
+        : () => invoke('delete_done', ident(t));
       tryRun(run, tr('deleted'));
     } else {
       state.confirmKey = key;
@@ -470,12 +487,12 @@ function renderTask(t) {
       closeCardOf('todo', t);
       circle.classList.add('checked');
       row.classList.add('completing');
-      setTimeout(() => tryRun(() => invoke('complete_task', { id: t.id })), 160);
+      setTimeout(() => tryRun(() => invoke('complete_task', ident(t))), 160);
       return;
     }
     flipNext = true;
     const next = status === 'doing' ? 'paused' : 'doing';
-    tryRun(() => invoke('set_status', { id: t.id, status: next })).then(() => {
+    tryRun(() => invoke('set_status', { ...ident(t), status: next })).then(() => {
       flipNext = false;
       autoOpenCard(t, status, next);
     });
@@ -559,7 +576,7 @@ function renderDone(t) {
   const restore = actionBtn(tr('restoreTitle'), 'undo');
   restore.addEventListener('click', () => {
     closeCardOf('done', t);
-    tryRun(() => invoke('restore_task', { id: t.id }), tr('restored'));
+    tryRun(() => invoke('restore_task', ident(t)), tr('restored'));
   });
   row.appendChild(restore);
   row.appendChild(deleteBtn('done', t));
@@ -583,7 +600,9 @@ function clearMarks() {
 function move(from, to) {
   dragFrom = -1;
   if (from === to || from + 1 === to) return; // 原地不动
-  tryRun(() => invoke('move_task', { from, to }));
+  const t = state.tasks[from];
+  if (!t) return;
+  tryRun(() => invoke('move_task', { from, to, created: t.created, text: t.text }));
 }
 
 // 拖到列表空白处 = 移到末尾（仅普通待办；行与分隔线上的事件由行自己处理）
@@ -722,7 +741,7 @@ function commitTitle() {
   const old = c.text;
   c.text = value; // 之后申请笔记编号时按新标题核对
   noteQueue = noteQueue
-    .then(() => invoke('update_task', { id: c.id, text: value }))
+    .then(() => invoke('update_task', { id: c.id, created: c.created, orig: old, text: value }))
     .then(refresh)
     .catch((e) => {
       c.text = old;
@@ -970,6 +989,56 @@ async function ensureCardKey(c) {
   return c.key;
 }
 
+/* ---------- agent 通过 MCP 改了数据：刷新列表，重新载入展开中的笔记 ---------- */
+
+let extPending = null; // { notes, deleted }：攒着还没刷新的改动
+let extTimer = 0;
+
+// 正在拖动、确认删除、展开卡片时先不刷新，免得打断操作
+const extBusy = () => dragFrom >= 0 || !!state.confirmKey || cardOpening || !!els.list.querySelector('.row.completing');
+
+function onExternalChange(fx) {
+  const p = (extPending ||= { notes: new Set(), deleted: new Set() });
+  fx.notes.forEach((k) => p.notes.add(k));
+  fx.deleted.forEach((k) => p.deleted.add(k));
+  // 任务连同笔记被删了：卡片里的笔记不再保存
+  if (card?.key && p.deleted.has(card.key)) {
+    clearTimeout(card.timer);
+    card.dirty = card.touched = false;
+  }
+  flushExternal();
+}
+
+function flushExternal() {
+  clearTimeout(extTimer);
+  if (!extPending) return;
+  if (extBusy()) {
+    extTimer = setTimeout(flushExternal, 400);
+    return;
+  }
+  const p = extPending;
+  extPending = null;
+  noteQueue = noteQueue
+    .then(refresh)
+    .then(() => card?.key && p.notes.has(card.key) && reloadCardNote(card))
+    .catch(() => {});
+}
+
+/** 卡片里的笔记被 agent 改写：没有未保存的编辑就载入新内容，否则保留正在编辑的 */
+async function reloadCardNote(c) {
+  if (c.dirty) return toast(tr('noteChangedKeep'));
+  const md = await invoke('read_note', { key: c.key });
+  if (card !== c || c.dirty) return;
+  const ed = els.noteEditor;
+  const focused = ed.contains(document.activeElement);
+  c.stamp = c.orig = null;
+  if (md.trim()) ed.innerHTML = MD.toHtml(md, noteSrc);
+  else ed.replaceChildren(placeholderLine());
+  NoteEditor.decorate(ed, true);
+  if (focused) placeCaret(ed, true);
+  toast(tr('noteUpdated'));
+}
+
 (() => {
   NoteEditor.attach(els.noteEditor, {
     session: () => card,
@@ -1078,6 +1147,7 @@ function syncSettingsForm() {
   stopRecording();
   els.setHotkey.textContent = settings.hotkey;
   els.hotkeyReset.hidden = settings.hotkey === DEFAULT_SETTINGS.hotkey;
+  syncMcpForm();
 }
 
 function applySettings() {
@@ -1179,10 +1249,122 @@ window.addEventListener(
   true,
 );
 
+/* MCP 服务：默认关闭；地址、端口、白名单改完（失焦）即保存并重启服务 */
+let mcp = null; // { config, status }
+let keyResetArmed = false;
+let keyResetTimer = 0;
+
+function setIconBtn(btn, name) {
+  btn.replaceChildren(icon(name));
+}
+
+function syncMcpForm() {
+  if (!mcp) return;
+  const { config: c, status: s } = mcp;
+  setRadio(els.setMcp, c.enabled ? 'on' : 'off');
+  const idle = (el) => document.activeElement !== el;
+  if (idle(els.mcpHost)) els.mcpHost.value = c.host;
+  if (idle(els.mcpPort)) els.mcpPort.value = c.port;
+  if (idle(els.mcpAllow)) els.mcpAllow.value = c.allowlist.join('\n');
+  els.mcpKey.value = c.key;
+  els.mcpKeyShow.title = tr(els.mcpKey.type === 'password' ? 'mcpKeyShow' : 'mcpKeyHide');
+  els.mcpKeyShow.hidden = els.mcpKeyCopy.hidden = !c.key;
+  els.mcpKeyReset.hidden = !c.key;
+  const running = s.running && s.url;
+  const warn = running && c.allowlist.length === 0;
+  els.mcpDot.className = s.error || warn ? 'dot err' : running ? 'dot on' : 'dot';
+  els.mcpStatus.className = s.error || warn ? 'status-text err' : 'status-text';
+  els.mcpStatus.textContent = s.error ? tErr(s.error) : warn ? tr('mcpAllowEmpty') : running ? tr('mcpRunning', s.url) : tr('mcpOff');
+  els.mcpUrlCopy.hidden = els.mcpConfigCopy.hidden = !running;
+}
+
+function showMcpKey(on) {
+  els.mcpKey.type = on ? 'text' : 'password';
+  setIconBtn(els.mcpKeyShow, on ? 'eyeOff' : 'eye');
+  els.mcpKeyShow.title = tr(on ? 'mcpKeyHide' : 'mcpKeyShow');
+}
+
+function resetKeyArm() {
+  keyResetArmed = false;
+  clearTimeout(keyResetTimer);
+  els.mcpKeyReset.classList.remove('confirm');
+  setIconBtn(els.mcpKeyReset, 'refresh');
+}
+
+async function loadMcp() {
+  try {
+    mcp = await invoke('get_mcp');
+  } catch (e) {
+    toast(tErr(e), true);
+  }
+  syncMcpForm();
+}
+
+async function saveMcp(patch) {
+  if (!mcp) return;
+  const c = { ...mcp.config, ...patch };
+  if (!(Number.isInteger(c.port) && c.port >= 1 && c.port <= 65535)) {
+    toast(tErr('端口无效'), true);
+    return syncMcpForm();
+  }
+  try {
+    mcp = await invoke('set_mcp', { enabled: c.enabled, host: c.host, port: c.port, allowlist: c.allowlist });
+  } catch (e) {
+    toast(tErr(e), true);
+  }
+  syncMcpForm();
+}
+
+const copyAndToast = (text, msg) => NoteEditor.copyText(text).then(() => toast(msg));
+
+els.setMcp.addEventListener('change', () => saveMcp({ enabled: radioValue(els.setMcp) === 'on' }));
+els.mcpHost.addEventListener('change', () => saveMcp({ host: els.mcpHost.value.trim() }));
+els.mcpPort.addEventListener('change', () => saveMcp({ port: Number(els.mcpPort.value.trim()) }));
+els.mcpAllow.addEventListener('change', () => saveMcp({ allowlist: els.mcpAllow.value.split(/[\s,]+/).filter(Boolean) }));
+for (const el of [els.mcpHost, els.mcpPort]) {
+  el.addEventListener('keydown', (e) => {
+    e.stopPropagation();
+    if (e.key === 'Enter') el.blur();
+  });
+}
+els.mcpAllow.addEventListener('keydown', (e) => e.stopPropagation());
+els.mcpKeyShow.addEventListener('click', () => showMcpKey(els.mcpKey.type === 'password'));
+els.mcpKeyCopy.addEventListener('click', () => copyAndToast(els.mcpKey.value, tr('copied')));
+els.mcpKeyReset.addEventListener('click', async () => {
+  if (!keyResetArmed) {
+    keyResetArmed = true;
+    els.mcpKeyReset.textContent = tr('confirm');
+    els.mcpKeyReset.classList.add('confirm');
+    keyResetTimer = setTimeout(resetKeyArm, 2200);
+    return;
+  }
+  resetKeyArm();
+  try {
+    mcp = await invoke('reset_mcp_key');
+    toast(tr('mcpKeyResetDone'));
+  } catch (e) {
+    toast(tErr(e), true);
+  }
+  syncMcpForm();
+});
+els.mcpUrlCopy.addEventListener('click', () => mcp?.status.url && copyAndToast(mcp.status.url, tr('copied')));
+els.mcpConfigCopy.addEventListener('click', () => {
+  if (!mcp?.status.url) return;
+  const conf = {
+    mcpServers: {
+      tinytd: { type: 'http', url: mcp.status.url, headers: { Authorization: `Bearer ${mcp.config.key}` } },
+    },
+  };
+  copyAndToast(JSON.stringify(conf, null, 2), tr('mcpConfigCopied'));
+});
+
 let closeTimer = 0;
 function openSettings() {
   clearTimeout(closeTimer);
   syncSettingsForm();
+  showMcpKey(false);
+  resetKeyArm();
+  loadMcp();
   els.settings.classList.remove('closing');
   els.settings.hidden = false;
 }
@@ -1227,6 +1409,8 @@ if (!invoke) {
   window.__TAURI__?.event?.listen('note-saved', () => {
     noteQueue = noteQueue.then(refresh).catch(() => {});
   });
+  // agent 通过 MCP 改了任务 / 笔记
+  window.__TAURI__?.event?.listen('data-changed', (e) => onExternalChange(e.payload));
   // 进行中时长每 30 秒刷新一次，只改文字，不打断编辑/拖拽
   setInterval(() => {
     for (const tag of els.list.querySelectorAll('.doing-tag')) {

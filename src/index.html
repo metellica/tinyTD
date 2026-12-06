@@ -154,6 +154,58 @@
         </div>
       </section>
 
+      <section class="group">
+        <h3 class="group-title" data-i18n="groupMcp"></h3>
+        <div class="card">
+          <div class="line">
+            <span class="line-text">
+              <span class="line-label" data-i18n="setMcp"></span>
+              <span class="line-desc" data-i18n="setMcpDesc"></span>
+            </span>
+            <div id="set-mcp" class="seg" role="radiogroup">
+              <label><input type="radio" name="mcp" value="on" /><span data-i18n="on"></span></label>
+              <label><input type="radio" name="mcp" value="off" /><span data-i18n="off"></span></label>
+            </div>
+          </div>
+          <label class="line">
+            <span class="line-label" data-i18n="mcpHost"></span>
+            <input id="mcp-host" class="ctl mono" type="text" maxlength="45" spellcheck="false" autocomplete="off" placeholder="127.0.0.1" />
+          </label>
+          <label class="line">
+            <span class="line-label" data-i18n="mcpPort"></span>
+            <input id="mcp-port" class="ctl mono port" type="text" inputmode="numeric" maxlength="5" spellcheck="false" autocomplete="off" />
+          </label>
+          <div class="line">
+            <span class="line-label">API Key</span>
+            <div class="key-ctl">
+              <input id="mcp-key" class="ctl mono" type="password" readonly data-i18n-placeholder="mcpKeyEmpty" />
+              <button id="btn-mcp-key-show" class="icon-btn" type="button" data-i18n-title="mcpKeyShow"></button>
+              <button id="btn-mcp-key-copy" class="icon-btn" type="button" data-i18n-title="mcpKeyCopy">
+                <svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5.5A1.5 1.5 0 0 1 6.5 4H15"/></svg>
+              </button>
+              <button id="btn-mcp-key-reset" class="icon-btn" type="button" data-i18n-title="mcpKeyReset"></button>
+            </div>
+          </div>
+          <div class="line line-col">
+            <span class="line-text">
+              <span class="line-label" data-i18n="mcpAllow"></span>
+              <span class="line-desc" data-i18n="mcpAllowDesc"></span>
+            </span>
+            <textarea id="mcp-allow" class="ctl area mono" rows="3" spellcheck="false" autocomplete="off" placeholder="127.0.0.1&#10;::1"></textarea>
+          </div>
+          <div class="line mcp-status">
+            <span id="mcp-dot" class="dot"></span>
+            <span id="mcp-status" class="status-text"></span>
+            <button id="btn-mcp-url-copy" class="icon-btn" type="button" data-i18n-title="mcpCopyUrl">
+              <svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 14a4.5 4.5 0 0 0 6.4 0l3-3a4.5 4.5 0 0 0-6.4-6.4l-1 1"/><path d="M14 10a4.5 4.5 0 0 0-6.4 0l-3 3a4.5 4.5 0 0 0 6.4 6.4l1-1"/></svg>
+            </button>
+            <button id="btn-mcp-config-copy" class="icon-btn" type="button" data-i18n-title="mcpCopyConfig">
+              <svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 4H7a2 2 0 0 0-2 2v4l-2 2 2 2v4a2 2 0 0 0 2 2h1"/><path d="M16 4h1a2 2 0 0 1 2 2v4l2 2-2 2v4a2 2 0 0 1-2 2h-1"/></svg>
+            </button>
+          </div>
+        </div>
+      </section>
+
       <div id="about" class="about">tinyTD</div>
     </div>
   </div>

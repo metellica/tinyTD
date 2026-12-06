@@ -96,6 +96,27 @@ const I18N = {
     previewLabel: '预览',
     preview: '写周报 · The quick brown fox 0123',
     previewMeta: '建于 今天 09:30',
+    groupMcp: 'MCP 服务',
+    setMcp: '启用 MCP 服务',
+    setMcpDesc: '让 AI agent 通过 HTTP 增删改查任务',
+    mcpHost: '监听地址',
+    mcpPort: '端口',
+    mcpKeyEmpty: '启用后自动生成',
+    mcpKeyShow: '显示',
+    mcpKeyHide: '隐藏',
+    mcpKeyCopy: '复制 API Key',
+    mcpKeyReset: '重新生成（旧 Key 立即失效）',
+    mcpKeyResetDone: '已生成新的 API Key',
+    mcpAllow: 'IP 白名单',
+    mcpAllowDesc: '每行一个 IP 或网段（如 192.168.1.0/24），名单以外的请求一律拒绝',
+    mcpAllowEmpty: '白名单为空，所有请求都会被拒绝',
+    mcpOff: '未启用',
+    mcpRunning: (url) => `运行中 · ${url}`,
+    mcpCopyUrl: '复制服务地址',
+    mcpCopyConfig: '复制客户端配置（JSON）',
+    mcpConfigCopied: '已复制客户端配置',
+    noteUpdated: '笔记已被 agent 更新',
+    noteChangedKeep: '笔记刚被 agent 修改，你正在编辑的内容会覆盖它',
   },
   en: {
     tabTodo: 'To do',
@@ -193,6 +214,27 @@ const I18N = {
     previewLabel: 'Preview',
     preview: '写周报 · The quick brown fox 0123',
     previewMeta: 'Created Today 09:30',
+    groupMcp: 'MCP server',
+    setMcp: 'Enable MCP server',
+    setMcpDesc: 'Let AI agents read and edit tasks over HTTP',
+    mcpHost: 'Listen address',
+    mcpPort: 'Port',
+    mcpKeyEmpty: 'Generated when enabled',
+    mcpKeyShow: 'Show',
+    mcpKeyHide: 'Hide',
+    mcpKeyCopy: 'Copy API key',
+    mcpKeyReset: 'Regenerate (the old key stops working)',
+    mcpKeyResetDone: 'New API key generated',
+    mcpAllow: 'IP allowlist',
+    mcpAllowDesc: 'One IP or range (e.g. 192.168.1.0/24) per line; requests from anywhere else are rejected',
+    mcpAllowEmpty: 'The allowlist is empty, so every request will be rejected',
+    mcpOff: 'Off',
+    mcpRunning: (url) => `Running · ${url}`,
+    mcpCopyUrl: 'Copy server URL',
+    mcpCopyConfig: 'Copy client config (JSON)',
+    mcpConfigCopied: 'Client config copied',
+    noteUpdated: 'Note updated by an agent',
+    noteChangedKeep: 'An agent just changed this note; your current edits will overwrite it',
   },
 };
 
@@ -208,6 +250,12 @@ const ERR_EN = {
   '不支持的图片格式': 'Unsupported image format',
   '图片过大（上限 20 MB）': 'Image too large (max 20 MB)',
   '笔记所属的任务已被删除': 'The task of this note has been deleted',
+  '监听地址无效，请填写 IP': 'Invalid listen address: enter an IP',
+  '端口无效': 'Invalid port',
+  // 以下为「前缀：详情」形式
+  '白名单条目无效': 'Invalid allowlist entry',
+  'MCP 服务启动失败': 'Failed to start the MCP server',
+  '写入失败': 'Write failed',
 };
 
 let currentLang = 'zh';
@@ -219,7 +267,10 @@ function tr(key, ...args) {
 
 function tErr(e) {
   const msg = String(e);
-  return currentLang === 'en' ? ERR_EN[msg] ?? msg : msg;
+  if (currentLang !== 'en') return msg;
+  if (ERR_EN[msg]) return ERR_EN[msg];
+  const i = msg.indexOf('：');
+  return i > 0 && ERR_EN[msg.slice(0, i)] ? `${ERR_EN[msg.slice(0, i)]}: ${msg.slice(i + 1)}` : msg;
 }
 
 function setLang(lang) {

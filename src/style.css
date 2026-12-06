@@ -13,6 +13,7 @@
   --accent-soft: #eef0ff;
   --danger: #e5484d;
   --danger-soft: #fdecec;
+  --ok: #16a34a;
   --sheet-bg: #f4f5f8;
   --card: #ffffff;
   --card-shadow: 0 0 0 1px rgba(20, 24, 40, 0.04), 0 1px 3px rgba(20, 24, 40, 0.06);
@@ -46,6 +47,7 @@
   --accent-soft: #262842;
   --danger: #f2666b;
   --danger-soft: #3a2124;
+  --ok: #4ade80;
   --sheet-bg: #121317;
   --card: #1c1d22;
   --card-shadow: 0 0 0 1px rgba(255, 255, 255, 0.04);
@@ -616,6 +618,27 @@ select option { background: var(--bg); color: var(--text); }
   color: var(--accent);
   font-weight: 500;
 }
+
+/* MCP 服务 */
+.ctl.mono { font-family: Consolas, "Cascadia Mono", "SF Mono", Menlo, ui-monospace, monospace; }
+.ctl.port { flex: none; width: 90px; }
+.key-ctl { flex: 1; min-width: 0; display: flex; align-items: center; justify-content: flex-end; gap: 2px; }
+.key-ctl .ctl { margin-right: 2px; }
+.key-ctl .ctl[readonly] { cursor: default; }
+.ctl.area {
+  max-width: none;
+  height: auto;
+  min-height: 60px;
+  padding: 6px 10px;
+  line-height: 1.5;
+  resize: vertical;
+}
+.mcp-status { justify-content: flex-start; gap: 8px; min-height: 40px; }
+.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex: none; transition: background 0.15s, box-shadow 0.15s; }
+.dot.on { background: var(--ok); box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.2); }
+.dot.err { background: var(--danger); box-shadow: 0 0 0 3px var(--danger-soft); }
+.status-text { flex: 1; min-width: 0; font-size: calc(var(--fs) - 1.5px); line-height: 1.45; color: var(--sub); overflow-wrap: anywhere; user-select: text; }
+.status-text.err { color: var(--danger); }
 
 .badge {
   padding: 1px 8px;

@@ -31,7 +31,7 @@ A minimal task notepad for fast-paced AI workflows: open it, type, press Enter. 
 - ❌ **Not a fit**: you need a mobile app, live sync across computers used at the same time, or team collaboration and task assignment.
 - ❌ **Not a fit**: long-term planning with reminders, due dates or scheduling.
 
-tinyTD has no built-in sync, no account and no server. If you really want to switch between several computers, read [Multiple computers](#multiple-computers) first.
+tinyTD has no built-in sync, no account and no cloud service (just an optional local MCP server that is off by default, see [MCP: let AI agents manage tasks](#mcp-let-ai-agents-manage-tasks)). If you really want to switch between several computers, read [Multiple computers](#multiple-computers) first.
 
 ## Download
 
@@ -55,7 +55,8 @@ Grab the installer for your platform from the [Releases](https://github.com/mete
 | Restore | Click `↩` in the Done list |
 | Clear done | "Clear" at the top right (asks for confirmation); while filtering by a project, only that project's completed tasks are cleared |
 | Show / hide | Global hotkey (default `Ctrl+K`, configurable in Settings) or a click on the tray icon; launching the app again just brings up the running window (single instance) |
-| Settings | ⚙ at the top right: global hotkey, close-button behavior (minimize to taskbar / hide to tray / quit; default is minimize), expand notes on pause / resume, light / dark / follow system, 中文 / English, font and font size |
+| Settings | ⚙ at the top right: global hotkey, close-button behavior (minimize to taskbar / hide to tray / quit; default is minimize), expand notes on pause / resume, light / dark / follow system, 中文 / English, font and font size, MCP server |
+| AI agents | Optional: turn on the MCP server in Settings (off by default) and agents such as Claude Code, Codex or Copilot can create, read, update and delete tasks and notes; the window refreshes live. See [MCP: let AI agents manage tasks](#mcp-let-ai-agents-manage-tasks) |
 | Quit | Depends on the close-button setting; right-click the tray icon → "Quit" always works |
 
 - 🕒 **Timestamps**: every task records its created time and last-modified time, plus a completed time when done, shown in small text under the task.
@@ -75,6 +76,7 @@ It contains:
 - `todo.txt`: active tasks, **line order is task order**
 - `done.txt`: completed tasks (appended in completion order)
 - `settings.json`: UI settings (maintained by the settings panel)
+- `mcp.json`: MCP server settings including the API key (only after the MCP server has been turned on)
 - `notes/<id>.md`: task notes in Markdown (the line carries `note:<id>`); images live in `notes/<id>/`. Deleting a task or clearing Done removes its notes too
 
 > For a portable setup, or to keep the data somewhere else (a cloud drive folder, a git repo), set the `TINYTD_DATA_DIR` environment variable to point the data directory at any folder, for example:
@@ -119,6 +121,41 @@ tinyTD is designed for use on one computer and has no built-in sync. Putting the
 - With a cloud drive, set the data folder to "Always keep on this device". If the files are on-demand placeholders or locked by the sync client, reads may fail and, in the worst case, data can be lost.
 - With git, todo.txt has one task per line, so line-based merges work well and you keep history; images in `notes/` will make the repo grow over time.
 
+## MCP: let AI agents manage tasks
+
+tinyTD has an optional built-in [MCP](https://modelcontextprotocol.io) server, so agents such as Claude Code, Codex, GitHub Copilot, Cursor or Claude.ai can create, read, update and delete tasks and notes. **It is off by default**; turn it on under Settings → MCP server.
+
+- **URL**: `http://<listen address>:<port>/mcp`, by default `http://127.0.0.1:7711/mcp` (Streamable HTTP, POST only, no SSE stream)
+- **Auth**: an API key, generated the first time you turn the server on. Clients send `Authorization: Bearer <key>` (or `X-API-Key: <key>`). You can copy or regenerate it in Settings; regenerating revokes the old key immediately
+- **IP allowlist**: one IP or range (e.g. `192.168.1.0/24`) per line; requests from any other address are rejected with 403. By default only this computer (`127.0.0.1`, `::1`) is allowed. The check uses the TCP peer address and ignores `X-Forwarded-For`
+- **Tools**: `list_tasks`, `add_task`, `update_task`, `set_task_status` (start / pause), `complete_task`, `restore_task`, `delete_task`, `move_task`, `read_note`, `write_note`. A task `id` is derived from its creation time and text, so it changes when the text changes; use the latest one returned
+- The window refreshes as soon as an agent changes something (it waits while you are dragging or confirming a delete). If an agent rewrites the note you have open, the new content is loaded unless you have unsaved edits; in that case your edits are kept and will overwrite the agent's change
+- The server only runs while tinyTD is running. Its settings, including the API key, live in `mcp.json` in the data directory; **exclude it if the data directory is in git or a cloud drive**
+
+Client config example (while the server is running, click `{}` in Settings to copy it):
+
+```json
+{
+  "mcpServers": {
+    "tinytd": {
+      "type": "http",
+      "url": "http://127.0.0.1:7711/mcp",
+      "headers": { "Authorization": "Bearer <your API key>" }
+    }
+  }
+}
+```
+
+Codex (`~/.codex/config.toml`):
+
+```toml
+[mcp_servers.tinytd]
+url = "http://127.0.0.1:7711/mcp"
+bearer_token_env_var = "TINYTD_MCP_KEY"   # put the API key in this environment variable
+```
+
+**Remote access**: set the listen address to `0.0.0.0` (or the IP of one network adapter) and add the other side's IP or range to the allowlist. Your OS firewall may ask for permission the first time. The server speaks plain HTTP, so across the internet go through a VPN such as Tailscale or WireGuard, or an HTTPS tunnel such as Cloudflare Tunnel, rather than forwarding a port on your router. Cloud agents such as Claude.ai can only reach public HTTPS URLs, so they need a tunnel; requests forwarded by a local tunnel client come from `127.0.0.1`, which the allowlist cannot tell apart, so the API key is your only protection there. ChatGPT connectors only support OAuth and cannot connect yet.
+
 ## Build from source
 
 Requirements: Rust stable, plus the WebView prerequisites for your platform:
@@ -133,7 +170,7 @@ cargo build --release
 # Output: src-tauri/target/release/tinytd (tinytd.exe on Windows)
 ```
 
-During development run `cargo test` (unit tests for todo.txt parsing and settings). After installing tauri-cli, `cargo tauri build` produces installers: NSIS on Windows, app / dmg on macOS, deb / AppImage on Linux (see `src-tauri/tauri.*.conf.json`).
+During development run `cargo test` (unit tests for todo.txt parsing, settings and the MCP server). After installing tauri-cli, `cargo tauri build` produces installers: NSIS on Windows, app / dmg on macOS, deb / AppImage on Linux (see `src-tauri/tauri.*.conf.json`).
 
 - `.github/workflows/ci.yml`: tests and builds on all three platforms for every push
 - `.github/workflows/release.yml`: pushing a `v*` tag (e.g. `git tag v0.1.1 && git push origin v0.1.1`) builds the installers and publishes them to Releases; bump the version in `tauri.conf.json` and `Cargo.toml` first
@@ -158,6 +195,7 @@ tinyTD/
 │  ├─ icons/               App icons
 │  └─ src/
 │     ├─ lib.rs            todo.txt parsing + invoke commands + unit tests
+│     ├─ mcp.rs            optional MCP server (HTTP, API key, IP allowlist, tools)
 │     └─ main.rs           Entry point
 ├─ .github/workflows/      CI and release
 ├─ docs/screenshots/       README screenshots
@@ -198,6 +236,6 @@ Observed on the same machine: an unsigned exe can write to `D:\` but every write
 ## Design choices
 
 - **Not included**: reminders / notifications, priorities, due dates, or a project manager (no project settings, colors or nesting). In fast-paced work you need a place to jot something down in two seconds, not yet another planner.
-- **No sync**: no account, no server, no mobile app. It's a work notepad for one computer and the data is local text files; to move between computers, use a cloud drive or git, see [Multiple computers](#multiple-computers).- **Included**: instant input, drag-to-reorder, edit timestamps, a reviewable and restorable done list, optional todo.txt `+project` markers to separate work / life / a trip without adding a step to input, and plain text you can move anywhere.
+- **No sync**: no account, no cloud server, no mobile app. It's a work notepad for one computer and the data is local text files; to move between computers, use a cloud drive or git, see [Multiple computers](#multiple-computers).- **Included**: instant input, drag-to-reorder, edit timestamps, a reviewable and restorable done list, optional todo.txt `+project` markers to separate work / life / a trip without adding a step to input, and plain text you can move anywhere.
 
 License: MIT

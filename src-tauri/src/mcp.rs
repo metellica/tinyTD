@@ -1,0 +1,928 @@
+//! MCP 服务：让 AI agent 通过 HTTP 增删改查任务（可选，默认关闭）
+//!
+//! - 传输：MCP Streamable HTTP 的无状态子集。`POST /mcp` 收一条 JSON-RPC 消息，直接回 JSON；
+//!   不提供 SSE 推送（GET 返回 405）
+//! - 认证：`Authorization: Bearer <key>` 或 `X-API-Key: <key>`
+//! - 访问控制：只接受白名单内的来源 IP（按 TCP 连接的对端地址判断，不信任 X-Forwarded-For）
+//! - 与界面在同一进程、共用数据锁；改动后通知界面刷新
+//! - 配置保存在数据目录的 mcp.json（含 API key，不要提交到 git）
+
+use std::io::Read;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use serde_json::{json, Map, Value};
+
+use super::*;
+
+pub const MCP_FILE: &str = "mcp.json";
+pub const DEFAULT_PORT: u16 = 7711;
+const MAX_BODY: u64 = 4 * 1024 * 1024;
+/// 支持的协议版本，第一个为首选
+const PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+
+const INSTRUCTIONS: &str = "tinyTD is the user's personal to-do list (plain todo.txt files). \
+Call list_tasks first: every task has an opaque `id` that you pass to the other tools. \
+The id is derived from the task's creation time and text, so it changes when the text is edited; \
+use the id returned by the last call. A word like `+Work` in the text is a project tag. \
+Status is `todo`, `doing` (timer running) or `paused`; completed tasks are in the done list. \
+Notes are Markdown. Keep task text short, one line.";
+
+// ---------- 配置 ----------
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpConfig {
+    pub enabled: bool,
+    /// 监听的 IP，如 `127.0.0.1`（仅本机）或 `0.0.0.0`（所有网卡）
+    pub host: String,
+    pub port: u16,
+    /// API key；第一次启用时自动生成
+    pub key: String,
+    /// 允许访问的来源：IP 或网段（CIDR）；名单以外一律拒绝
+    pub allowlist: Vec<String>,
+}
+
+impl Default for McpConfig {
+    fn default() -> Self {
+        McpConfig {
+            enabled: false,
+            host: "127.0.0.1".into(),
+            port: DEFAULT_PORT,
+            key: String::new(),
+            allowlist: vec!["127.0.0.1".into(), "::1".into()],
+        }
+    }
+}
+
+pub fn load_config(dir: &Path) -> McpConfig {
+    let mut c: McpConfig = fs::read_to_string(dir.join(MCP_FILE))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    if !valid_key(&c.key) {
+        c.key.clear();
+    }
+    if c.host.trim().parse::<IpAddr>().is_err() {
+        c.host = McpConfig::default().host;
+    }
+    if c.port == 0 {
+        c.port = DEFAULT_PORT;
+    }
+    c.allowlist.retain(|e| parse_net(e).is_some());
+    c
+}
+
+pub fn save_config(dir: &Path, c: &McpConfig) -> R<()> {
+    let json = serde_json::to_string_pretty(c).map_err(|e| format!("写入失败：{e}"))?;
+    fs::write(dir.join(MCP_FILE), json).map_err(|e| format!("写入失败：{e}"))
+}
+
+/// 校验并规整来自界面的设置；白名单可用逗号、空白或换行分隔，重复的只留一个
+pub fn checked(mut c: McpConfig) -> R<McpConfig> {
+    c.host = c.host.trim().to_string();
+    if c.host.parse::<IpAddr>().is_err() {
+        return Err("监听地址无效，请填写 IP".into());
+    }
+    if c.port == 0 {
+        return Err("端口无效".into());
+    }
+    let mut list: Vec<String> = Vec::new();
+    for e in c
+        .allowlist
+        .iter()
+        .flat_map(|s| s.split(|ch: char| ch == ',' || ch.is_whitespace()))
+        .filter(|s| !s.is_empty())
+    {
+        if parse_net(e).is_none() {
+            return Err(format!("白名单条目无效：{e}"));
+        }
+        if !list.iter().any(|x| x == e) {
+            list.push(e.to_string());
+        }
+    }
+    c.allowlist = list;
+    Ok(c)
+}
+
+fn valid_key(k: &str) -> bool {
+    (16..=256).contains(&k.len()) && k.bytes().all(|b| b.is_ascii_graphic())
+}
+
+pub fn new_key() -> String {
+    let mut b = [0u8; 24];
+    getrandom::fill(&mut b).expect("系统随机数不可用");
+    let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    format!("ttd_{hex}")
+}
+
+/// 常量时间比较，避免按响应时间逐字节猜 key
+fn same_key(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+// ---------- IP 白名单 ----------
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Net {
+    addr: IpAddr,
+    prefix: u8,
+}
+
+/// `1.2.3.4`、`192.168.1.0/24`、`::1`、`fd00::/8`
+pub fn parse_net(s: &str) -> Option<Net> {
+    let s = s.trim();
+    let (a, p) = match s.split_once('/') {
+        Some((a, p)) => (a, Some(p.parse::<u8>().ok()?)),
+        None => (s, None),
+    };
+    let mut addr: IpAddr = a.parse().ok()?;
+    if p.is_none() {
+        addr = addr.to_canonical();
+    }
+    let max = if addr.is_ipv4() { 32 } else { 128 };
+    let prefix = p.unwrap_or(max);
+    (prefix <= max).then_some(Net { addr, prefix })
+}
+
+impl Net {
+    fn contains(&self, ip: IpAddr) -> bool {
+        match (self.addr, ip.to_canonical()) {
+            (IpAddr::V4(n), IpAddr::V4(i)) => {
+                let mask = u32::MAX.checked_shl(32 - u32::from(self.prefix)).unwrap_or(0);
+                u32::from(n) & mask == u32::from(i) & mask
+            }
+            (IpAddr::V6(n), IpAddr::V6(i)) => {
+                let mask = u128::MAX.checked_shl(128 - u32::from(self.prefix)).unwrap_or(0);
+                u128::from(n) & mask == u128::from(i) & mask
+            }
+            _ => false,
+        }
+    }
+}
+
+fn allowed(list: &[Net], ip: IpAddr) -> bool {
+    list.iter().any(|n| n.contains(ip))
+}
+
+// ---------- 服务 ----------
+
+/// 一次工具调用对界面的影响
+#[derive(Debug, Default, Clone, PartialEq, Serialize)]
+pub struct Effects {
+    /// 任务列表有变化
+    pub changed: bool,
+    /// 正文被改写的笔记
+    pub notes: Vec<String>,
+    /// 随任务一起删掉的笔记
+    pub deleted: Vec<String>,
+}
+
+/// 服务运行所需：数据目录、与界面共用的数据锁、改动后的通知
+pub struct Ctx {
+    pub dir: PathBuf,
+    pub lock: Arc<Mutex<()>>,
+    pub notify: Box<dyn Fn(&Effects) + Send + Sync>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct McpStatus {
+    pub running: bool,
+    /// 本机访问用的地址
+    pub url: Option<String>,
+    pub error: Option<String>,
+}
+
+pub struct Service {
+    pub config: McpConfig,
+    ctx: Arc<Ctx>,
+    running: Option<Running>,
+    error: Option<String>,
+}
+
+impl Service {
+    pub fn new(config: McpConfig, ctx: Arc<Ctx>) -> Self {
+        Service { config, ctx, running: None, error: None }
+    }
+
+    pub fn status(&self) -> McpStatus {
+        McpStatus {
+            running: self.running.is_some(),
+            url: self.running.as_ref().map(|r| local_url(r.addr)),
+            error: self.error.clone(),
+        }
+    }
+
+    /// 按当前配置停止 / （重新）启动；启用时还没有 key 就生成一个并保存
+    pub fn apply(&mut self) {
+        if let Some(r) = self.running.take() {
+            r.stop();
+        }
+        self.error = None;
+        if !self.config.enabled {
+            return;
+        }
+        if self.config.key.is_empty() {
+            self.config.key = new_key();
+            if let Err(e) = save_config(&self.ctx.dir, &self.config) {
+                self.error = Some(e);
+                return;
+            }
+        }
+        match start(&self.config, self.ctx.clone()) {
+            Ok(r) => self.running = Some(r),
+            Err(e) => self.error = Some(e),
+        }
+    }
+}
+
+fn local_url(addr: SocketAddr) -> String {
+    let ip = match addr.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ip => ip,
+    };
+    format!("http://{}/mcp", SocketAddr::new(ip, addr.port()))
+}
+
+struct Guard {
+    key: String,
+    allow: Vec<Net>,
+}
+
+struct Running {
+    server: Arc<tiny_http::Server>,
+    stop: Arc<AtomicBool>,
+    thread: JoinHandle<()>,
+    addr: SocketAddr,
+}
+
+fn start(cfg: &McpConfig, ctx: Arc<Ctx>) -> R<Running> {
+    let ip: IpAddr = cfg.host.parse().map_err(|_| "监听地址无效，请填写 IP".to_string())?;
+    // 刚停掉的旧服务可能还没释放端口，稍等重试
+    let mut tries = 0;
+    let server = loop {
+        match tiny_http::Server::http(SocketAddr::new(ip, cfg.port)) {
+            Ok(s) => break Arc::new(s),
+            Err(e) => {
+                tries += 1;
+                if tries >= 10 {
+                    return Err(format!("MCP 服务启动失败：{e}"));
+                }
+                thread::sleep(Duration::from_millis(60));
+            }
+        }
+    };
+    let addr = server.server_addr().to_ip().unwrap_or(SocketAddr::new(ip, cfg.port));
+    let guard = Arc::new(Guard {
+        key: cfg.key.clone(),
+        allow: cfg.allowlist.iter().filter_map(|e| parse_net(e)).collect(),
+    });
+    let stop = Arc::new(AtomicBool::new(false));
+    let (srv, flag) = (server.clone(), stop.clone());
+    let thread = thread::spawn(move || loop {
+        match srv.recv() {
+            Ok(req) if !flag.load(Ordering::SeqCst) => {
+                let (ctx, guard) = (ctx.clone(), guard.clone());
+                thread::spawn(move || handle(&ctx, &guard, req));
+            }
+            _ if flag.load(Ordering::SeqCst) => break,
+            _ => {}
+        }
+    });
+    Ok(Running { server, stop, thread, addr })
+}
+
+impl Running {
+    fn stop(self) {
+        let Running { server, stop, thread, addr } = self;
+        stop.store(true, Ordering::SeqCst);
+        server.unblock();
+        let _ = thread.join();
+        // 最后一个引用：tiny_http 关闭监听并连一下自己，唤醒它的 accept 线程
+        drop(server);
+        // 监听 0.0.0.0 / :: 时它连不上自己（Windows），改连回环地址，端口才会释放
+        if addr.ip().is_unspecified() {
+            let lo = if addr.is_ipv4() { IpAddr::V4(Ipv4Addr::LOCALHOST) } else { IpAddr::V6(Ipv6Addr::LOCALHOST) };
+            let _ = TcpStream::connect_timeout(&SocketAddr::new(lo, addr.port()), Duration::from_millis(300));
+        }
+    }
+}
+
+fn header(name: &str, value: &str) -> tiny_http::Header {
+    tiny_http::Header::from_bytes(name.as_bytes(), value.as_bytes()).expect("合法的响应头")
+}
+
+fn reply_text(req: tiny_http::Request, code: u16, text: &str, extra: Option<tiny_http::Header>) {
+    let mut res = tiny_http::Response::from_string(text)
+        .with_status_code(code)
+        .with_header(header("Content-Type", "text/plain; charset=utf-8"));
+    if let Some(h) = extra {
+        res = res.with_header(h);
+    }
+    let _ = req.respond(res);
+}
+
+fn reply_json(req: tiny_http::Request, code: u16, body: &Value) {
+    let res = tiny_http::Response::from_string(body.to_string())
+        .with_status_code(code)
+        .with_header(header("Content-Type", "application/json"));
+    let _ = req.respond(res);
+}
+
+fn handle(ctx: &Ctx, guard: &Guard, mut req: tiny_http::Request) {
+    if !req.remote_addr().is_some_and(|a| allowed(&guard.allow, a.ip())) {
+        return reply_text(req, 403, "Forbidden: IP not in allowlist", None);
+    }
+    let find = |name: &'static str| {
+        req.headers()
+            .iter()
+            .find(|h| h.field.equiv(name))
+            .map(|h| h.value.as_str().trim().to_string())
+    };
+    let token = find("Authorization")
+        .and_then(|v| {
+            let (scheme, rest) = v.split_once(' ')?;
+            scheme.eq_ignore_ascii_case("bearer").then(|| rest.trim().to_string())
+        })
+        .or_else(|| find("X-API-Key"));
+    let ok = !guard.key.is_empty()
+        && token.is_some_and(|t| same_key(t.as_bytes(), guard.key.as_bytes()));
+    if !ok {
+        let challenge = header("WWW-Authenticate", "Bearer realm=\"tinyTD\"");
+        return reply_text(req, 401, "Unauthorized: missing or invalid API key", Some(challenge));
+    }
+    let path = req.url().split('?').next().unwrap_or_default();
+    if path.trim_end_matches('/') != "/mcp" {
+        return reply_text(req, 404, "Not found: use /mcp", None);
+    }
+    if *req.method() != tiny_http::Method::Post {
+        return reply_text(req, 405, "Method not allowed", Some(header("Allow", "POST")));
+    }
+    let mut body = Vec::new();
+    if req.as_reader().take(MAX_BODY + 1).read_to_end(&mut body).is_err() {
+        return reply_text(req, 400, "Bad request", None);
+    }
+    if body.len() as u64 > MAX_BODY {
+        return reply_text(req, 413, "Request too large", None);
+    }
+    match serde_json::from_slice::<Value>(&body) {
+        Err(_) => reply_json(req, 400, &rpc_error(Value::Null, -32700, "Parse error")),
+        Ok(msg) => match dispatch(ctx, msg) {
+            Some(out) => reply_json(req, 200, &out),
+            None => {
+                let _ = req.respond(tiny_http::Response::empty(202));
+            }
+        },
+    }
+}
+
+// ---------- JSON-RPC ----------
+
+fn rpc_error(id: Value, code: i64, message: &str) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
+}
+
+/// 处理一条（或一批）JSON-RPC 消息；通知和客户端发来的响应不需要回复，返回 None
+pub fn dispatch(ctx: &Ctx, msg: Value) -> Option<Value> {
+    if let Value::Array(items) = msg {
+        let out: Vec<Value> = items.into_iter().filter_map(|m| dispatch_one(ctx, m)).collect();
+        return (!out.is_empty()).then_some(Value::Array(out));
+    }
+    dispatch_one(ctx, msg)
+}
+
+fn dispatch_one(ctx: &Ctx, msg: Value) -> Option<Value> {
+    let Some(obj) = msg.as_object() else {
+        return Some(rpc_error(Value::Null, -32600, "Invalid Request"));
+    };
+    let Some(method) = obj.get("method").and_then(Value::as_str) else {
+        if obj.contains_key("result") || obj.contains_key("error") {
+            return None;
+        }
+        return Some(rpc_error(obj.get("id").cloned().unwrap_or(Value::Null), -32600, "Invalid Request"));
+    };
+    let id = obj.get("id").cloned()?;
+    let params = obj.get("params").cloned().unwrap_or(Value::Null);
+    let result = match method {
+        "initialize" => Ok(initialize(&params)),
+        "ping" => Ok(json!({})),
+        "tools/list" => Ok(json!({ "tools": tool_defs() })),
+        "tools/call" => call_tool(ctx, &params),
+        _ => Err((-32601, format!("Method not found: {method}"))),
+    };
+    Some(match result {
+        Ok(r) => json!({ "jsonrpc": "2.0", "id": id, "result": r }),
+        Err((code, message)) => rpc_error(id, code, &message),
+    })
+}
+
+fn initialize(params: &Value) -> Value {
+    let asked = params.get("protocolVersion").and_then(Value::as_str).unwrap_or_default();
+    let version = PROTOCOL_VERSIONS.iter().find(|v| **v == asked).unwrap_or(&PROTOCOL_VERSIONS[0]);
+    json!({
+        "protocolVersion": version,
+        "capabilities": { "tools": { "listChanged": false } },
+        "serverInfo": { "name": "tinyTD", "version": env!("CARGO_PKG_VERSION") },
+        "instructions": INSTRUCTIONS,
+    })
+}
+
+fn call_tool(ctx: &Ctx, params: &Value) -> Result<Value, (i64, String)> {
+    let name = params
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or((-32602, "Missing tool name".to_string()))?;
+    if !TOOL_NAMES.contains(&name) {
+        return Err((-32602, format!("Unknown tool: {name}")));
+    }
+    let empty = Map::new();
+    let args = params.get("arguments").and_then(Value::as_object).unwrap_or(&empty);
+    let out = {
+        let _g = ctx.lock.lock().map_err(|_| (-32603, "Internal lock error".to_string()))?;
+        run_tool(&ctx.dir, name, args)
+    };
+    Ok(match out {
+        Ok((value, fx)) => {
+            if fx != Effects::default() {
+                (ctx.notify)(&fx);
+            }
+            json!({
+                "content": [{ "type": "text", "text": serde_json::to_string_pretty(&value).unwrap_or_default() }],
+                "structuredContent": value,
+                "isError": false,
+            })
+        }
+        Err(e) => json!({ "content": [{ "type": "text", "text": e }], "isError": true }),
+    })
+}
+
+// ---------- 工具 ----------
+
+const TOOL_NAMES: &[&str] = &[
+    "list_tasks",
+    "add_task",
+    "update_task",
+    "set_task_status",
+    "complete_task",
+    "restore_task",
+    "delete_task",
+    "move_task",
+    "read_note",
+    "write_note",
+];
+
+fn tool_defs() -> Value {
+    let id = json!({ "type": "string", "description": "Task id from list_tasks" });
+    let obj = |props: Value, required: &[&str]| json!({ "type": "object", "properties": props, "required": required });
+    let write = |read_only: bool, destructive: bool| {
+        json!({ "readOnlyHint": read_only, "destructiveHint": destructive, "openWorldHint": false })
+    };
+    json!([
+        {
+            "name": "list_tasks",
+            "title": "List tasks",
+            "description": "List to-do tasks in their order (in-progress and paused ones included), optionally the done list too. Returns ids for the other tools.",
+            "inputSchema": obj(json!({
+                "project": { "type": "string", "description": "Only tasks tagged +project (with or without the +)" },
+                "include_done": { "type": "boolean", "description": "Also return completed tasks (default false)" }
+            }), &[]),
+            "annotations": write(true, false)
+        },
+        {
+            "name": "add_task",
+            "title": "Add task",
+            "description": "Append a new to-do task. Text is a single short line; put +project anywhere in it to tag it.",
+            "inputSchema": obj(json!({
+                "text": { "type": "string", "description": "Task text" },
+                "project": { "type": "string", "description": "Project tag to add if the text has none, e.g. Work" }
+            }), &["text"]),
+            "annotations": write(false, false)
+        },
+        {
+            "name": "update_task",
+            "title": "Edit task text",
+            "description": "Replace the text of a to-do task. Returns the task with its new id.",
+            "inputSchema": obj(json!({ "id": id, "text": { "type": "string", "description": "New task text" } }), &["id", "text"]),
+            "annotations": write(false, false)
+        },
+        {
+            "name": "set_task_status",
+            "title": "Start or pause task",
+            "description": "Start (doing, starts the timer) or pause (paused, keeps the time spent) a to-do task.",
+            "inputSchema": obj(json!({ "id": id, "status": { "type": "string", "enum": ["doing", "paused"] } }), &["id", "status"]),
+            "annotations": write(false, false)
+        },
+        {
+            "name": "complete_task",
+            "title": "Complete task",
+            "description": "Mark a to-do task as done; it moves to the done list with the time spent.",
+            "inputSchema": obj(json!({ "id": id }), &["id"]),
+            "annotations": write(false, false)
+        },
+        {
+            "name": "restore_task",
+            "title": "Restore task",
+            "description": "Move a completed task back to the to-do list.",
+            "inputSchema": obj(json!({ "id": id }), &["id"]),
+            "annotations": write(false, false)
+        },
+        {
+            "name": "delete_task",
+            "title": "Delete task",
+            "description": "Permanently delete a to-do or completed task together with its note.",
+            "inputSchema": obj(json!({ "id": id }), &["id"]),
+            "annotations": write(false, true)
+        },
+        {
+            "name": "move_task",
+            "title": "Reorder task",
+            "description": "Move a to-do task to a 0-based position in the to-do list (the `position` field of list_tasks).",
+            "inputSchema": obj(json!({ "id": id, "position": { "type": "integer", "minimum": 0 } }), &["id", "position"]),
+            "annotations": write(false, false)
+        },
+        {
+            "name": "read_note",
+            "title": "Read note",
+            "description": "Read the Markdown note of a to-do or completed task (empty if none).",
+            "inputSchema": obj(json!({ "id": id }), &["id"]),
+            "annotations": write(true, false)
+        },
+        {
+            "name": "write_note",
+            "title": "Write note",
+            "description": "Replace the whole Markdown note of a task (read it first to keep existing content). Supports headings, lists, bold, italic, strikethrough, code and links. Empty content deletes the note.",
+            "inputSchema": obj(json!({ "id": id, "content": { "type": "string" } }), &["id", "content"]),
+            "annotations": write(false, true)
+        }
+    ])
+}
+
+/// 任务标识：创建时间 + 文本的哈希。行号会随排序、删除变化，不能直接给 agent 用
+fn task_ref(created: &str, text: &str) -> String {
+    let mut h: u32 = 0x811c_9dc5;
+    for b in text.bytes() {
+        h ^= u32::from(b);
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    format!("{created}#{h:08x}")
+}
+
+fn task_json(t: &Task) -> Value {
+    let status = if t.doing.is_some() {
+        "doing"
+    } else if t.spent.is_some() {
+        "paused"
+    } else {
+        "todo"
+    };
+    let mut v = json!({
+        "id": task_ref(&t.created, &t.text),
+        "position": t.id,
+        "text": t.text,
+        "status": status,
+        "projects": t.projects,
+        "created": t.created,
+        "has_note": t.has_note,
+    });
+    if let Some(m) = &t.modified {
+        v["modified"] = json!(m);
+    }
+    if let Some(d) = &t.doing {
+        v["started"] = json!(d);
+    }
+    if status != "todo" {
+        let running = t.doing.as_deref().map_or(0, |d| minutes_between(d, &now_ts()));
+        v["spent_minutes"] = json!(t.spent.unwrap_or(0) + running);
+    }
+    v
+}
+
+fn done_json(t: &DoneTask) -> Value {
+    let mut v = json!({
+        "id": task_ref(&t.created, &t.text),
+        "text": t.text,
+        "status": "done",
+        "projects": t.projects,
+        "created": t.created,
+        "completed": t.completed,
+        "has_note": t.has_note,
+    });
+    if let Some(m) = &t.modified {
+        v["modified"] = json!(m);
+    }
+    if let Some(s) = t.spent {
+        v["spent_minutes"] = json!(s);
+    }
+    v
+}
+
+fn not_found(id: &str) -> String {
+    format!("Task not found: {id}. It may have been changed; call list_tasks to get current ids.")
+}
+
+fn find_todo(dir: &Path, id: &str) -> R<Task> {
+    load_tasks(dir)
+        .into_iter()
+        .find(|t| task_ref(&t.created, &t.text) == id)
+        .ok_or_else(|| not_found(id))
+}
+
+fn find_done(dir: &Path, id: &str) -> R<DoneTask> {
+    load_done(dir)
+        .into_iter()
+        .find(|t| task_ref(&t.created, &t.text) == id)
+        .ok_or_else(|| not_found(id))
+}
+
+/// 在待办和已完成里找任务 -> (是否已完成, 行号, 笔记编号)
+fn find_any(dir: &Path, id: &str) -> R<(bool, usize, Option<String>)> {
+    if let Ok(t) = find_todo(dir, id) {
+        return Ok((false, t.id, t.note));
+    }
+    find_done(dir, id).map(|t| (true, t.id, t.note))
+}
+
+fn arg_str<'a>(args: &'a Map<String, Value>, k: &str) -> R<&'a str> {
+    args.get(k)
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("Missing or invalid argument: {k}"))
+}
+
+fn changed() -> Effects {
+    Effects { changed: true, ..Effects::default() }
+}
+
+/// 执行工具；调用方须已持有数据锁
+fn run_tool(dir: &Path, name: &str, args: &Map<String, Value>) -> R<(Value, Effects)> {
+    match name {
+        "list_tasks" => {
+            let project = args
+                .get("project")
+                .and_then(Value::as_str)
+                .map(|p| p.trim().trim_start_matches('+'))
+                .filter(|p| !p.is_empty());
+            let keep = |ps: &Vec<String>| project.map_or(true, |p| ps.iter().any(|x| x == p));
+            let tasks: Vec<Value> = load_tasks(dir).iter().filter(|t| keep(&t.projects)).map(task_json).collect();
+            let mut out = json!({ "tasks": tasks });
+            if args.get("include_done").and_then(Value::as_bool).unwrap_or(false) {
+                let done: Vec<Value> = load_done(dir).iter().filter(|t| keep(&t.projects)).map(done_json).collect();
+                out["done"] = json!(done);
+            }
+            Ok((out, Effects::default()))
+        }
+        "add_task" => {
+            let mut text = clean_text(arg_str(args, "text")?)?;
+            if let Some(p) = args.get("project").and_then(Value::as_str) {
+                let p = p.trim().trim_start_matches('+');
+                if !p.is_empty() {
+                    if projects_of(&format!("+{p}")) != [p.to_string()] {
+                        return Err(format!("Invalid project name: {p}"));
+                    }
+                    if !projects_of(&text).iter().any(|x| x == p) {
+                        text = format!("{text} +{p}");
+                    }
+                }
+            }
+            let t = add_task_at(dir, &text)?;
+            Ok((json!({ "task": task_json(&t) }), changed()))
+        }
+        "update_task" => {
+            let t = find_todo(dir, arg_str(args, "id")?)?;
+            update_task_at(dir, t.id, arg_str(args, "text")?)?;
+            let t = load_tasks(dir).into_iter().nth(t.id).ok_or(NOT_FOUND)?;
+            Ok((json!({ "task": task_json(&t) }), changed()))
+        }
+        "set_task_status" => {
+            let status = arg_str(args, "status")?;
+            if !matches!(status, "doing" | "paused") {
+                return Err("status must be \"doing\" or \"paused\"".into());
+            }
+            let t = find_todo(dir, arg_str(args, "id")?)?;
+            set_status_at(dir, t.id, status)?;
+            let t = load_tasks(dir).into_iter().nth(t.id).ok_or(NOT_FOUND)?;
+            Ok((json!({ "task": task_json(&t) }), changed()))
+        }
+        "complete_task" => {
+            let t = find_todo(dir, arg_str(args, "id")?)?;
+            complete_task_at(dir, t.id)?;
+            let d = load_done(dir).pop().ok_or(NOT_FOUND)?;
+            Ok((json!({ "task": done_json(&d) }), changed()))
+        }
+        "restore_task" => {
+            let d = find_done(dir, arg_str(args, "id")?)?;
+            restore_task_at(dir, d.id)?;
+            let t = load_tasks(dir).pop().ok_or(NOT_FOUND)?;
+            Ok((json!({ "task": task_json(&t) }), changed()))
+        }
+        "delete_task" => {
+            let id = arg_str(args, "id")?;
+            let (done, line, _) = find_any(dir, id)?;
+            let key = if done { delete_done_at(dir, line)? } else { remove_task_at(dir, line)? };
+            let fx = Effects { changed: true, deleted: key.into_iter().collect(), ..Effects::default() };
+            Ok((json!({ "deleted": id }), fx))
+        }
+        "move_task" => {
+            let t = find_todo(dir, arg_str(args, "id")?)?;
+            let position = args
+                .get("position")
+                .and_then(Value::as_u64)
+                .ok_or("Missing or invalid argument: position")?;
+            let len = read_lines(&dir.join(TODO_FILE)).len();
+            let pos = usize::try_from(position).unwrap_or(usize::MAX).min(len.saturating_sub(1));
+            let to = if pos <= t.id { pos } else { pos + 1 };
+            move_task_at(dir, t.id, to)?;
+            Ok((json!({ "id": task_ref(&t.created, &t.text), "position": pos }), changed()))
+        }
+        "read_note" => {
+            let id = arg_str(args, "id")?;
+            let (_, _, key) = find_any(dir, id)?;
+            let note = match key {
+                Some(k) => read_note_at(dir, &k)?,
+                None => String::new(),
+            };
+            Ok((json!({ "id": id, "note": note }), Effects::default()))
+        }
+        "write_note" => {
+            let id = arg_str(args, "id")?;
+            let content = arg_str(args, "content")?;
+            let (done, line, key) = find_any(dir, id)?;
+            if key.is_none() && content.trim().is_empty() {
+                return Ok((json!({ "id": id, "has_note": false }), Effects::default()));
+            }
+            let key = match key {
+                Some(k) => k,
+                None => note_key_at(dir, done, line)?,
+            };
+            write_note_at(dir, &key, content, false)?;
+            let fx = Effects { changed: true, notes: vec![key], ..Effects::default() };
+            Ok((json!({ "id": id, "has_note": !content.trim().is_empty() }), fx))
+        }
+        _ => Err(format!("Unknown tool: {name}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn test_ctx(name: &str) -> Ctx {
+        let dir = std::env::temp_dir().join(format!("tinytd-mcp-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        Ctx { dir, lock: Arc::new(Mutex::new(())), notify: Box::new(|_| {}) }
+    }
+
+    fn call(ctx: &Ctx, name: &str, args: Value) -> Value {
+        let msg = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": args } });
+        dispatch(ctx, msg).unwrap()["result"].clone()
+    }
+
+    fn ok(ctx: &Ctx, name: &str, args: Value) -> Value {
+        let r = call(ctx, name, args);
+        assert_eq!(r["isError"], false, "{name}: {r}");
+        r["structuredContent"].clone()
+    }
+
+    #[test]
+    fn allowlist_matching() {
+        let list: Vec<Net> = ["127.0.0.1", "192.168.1.0/24", "fd00::/8"].iter().filter_map(|s| parse_net(s)).collect();
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert!(allowed(&list, ip("127.0.0.1")));
+        assert!(allowed(&list, ip("::ffff:127.0.0.1")), "双栈监听时的 IPv4 映射地址");
+        assert!(allowed(&list, ip("192.168.1.200")));
+        assert!(!allowed(&list, ip("192.168.2.1")));
+        assert!(allowed(&list, ip("fd12::1")));
+        assert!(!allowed(&list, ip("::1")));
+        assert!(!allowed(&[], ip("127.0.0.1")), "空名单拒绝所有请求");
+        let any = [parse_net("0.0.0.0/0").unwrap()];
+        assert!(allowed(&any, ip("8.8.8.8")));
+        for bad in ["", "abc", "10.0.0.0/33", "10.0.0.0/", "::/129", "1.2.3.4/x"] {
+            assert!(parse_net(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn config_checked() {
+        let c = checked(McpConfig {
+            host: " 0.0.0.0 ".into(),
+            allowlist: vec!["127.0.0.1, 10.0.0.0/8\n127.0.0.1".into(), "  ".into()],
+            ..McpConfig::default()
+        })
+        .unwrap();
+        assert_eq!(c.host, "0.0.0.0");
+        assert_eq!(c.allowlist, ["127.0.0.1", "10.0.0.0/8"]);
+        assert!(checked(McpConfig { host: "localhost".into(), ..McpConfig::default() }).is_err());
+        assert!(checked(McpConfig { port: 0, ..McpConfig::default() }).is_err());
+        let bad = checked(McpConfig { allowlist: vec!["10.0.0.1/40".into()], ..McpConfig::default() });
+        assert_eq!(bad.unwrap_err(), "白名单条目无效：10.0.0.1/40");
+        assert!(!McpConfig::default().enabled, "默认关闭");
+        assert!(valid_key(&new_key()) && new_key() != new_key());
+    }
+
+    #[test]
+    fn protocol_basics() {
+        let ctx = test_ctx("rpc");
+        let init = |v: &str| {
+            let msg = json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize", "params": { "protocolVersion": v } });
+            dispatch(&ctx, msg).unwrap()["result"]["protocolVersion"].clone()
+        };
+        assert_eq!(init("2025-06-18"), "2025-06-18");
+        assert_eq!(init("1999-01-01"), PROTOCOL_VERSIONS[0]);
+        assert!(dispatch(&ctx, json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })).is_none());
+        let tools = dispatch(&ctx, json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" })).unwrap();
+        let names: Vec<&str> = tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert_eq!(names, TOOL_NAMES);
+        let unknown = dispatch(&ctx, json!({ "jsonrpc": "2.0", "id": 3, "method": "nope" })).unwrap();
+        assert_eq!(unknown["error"]["code"], -32601);
+        let bad_tool = json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": { "name": "rm_rf" } });
+        assert_eq!(dispatch(&ctx, bad_tool).unwrap()["error"]["code"], -32602);
+        let _ = fs::remove_dir_all(&ctx.dir);
+    }
+
+    #[test]
+    fn task_lifecycle() {
+        let ctx = test_ctx("tools");
+        let a = ok(&ctx, "add_task", json!({ "text": "write\nreport", "project": "+Work" }))["task"].clone();
+        assert_eq!(a["text"], "write report +Work", "换行会破坏 todo.txt，必须去掉");
+        assert_eq!(a["projects"], json!(["Work"]));
+        ok(&ctx, "add_task", json!({ "text": "buy milk" }));
+
+        let listed = ok(&ctx, "list_tasks", json!({ "project": "Work" }));
+        assert_eq!(listed["tasks"].as_array().unwrap().len(), 1);
+        let id = listed["tasks"][0]["id"].as_str().unwrap().to_string();
+
+        let u = ok(&ctx, "update_task", json!({ "id": id, "text": "write weekly report +Work" }))["task"].clone();
+        let id2 = u["id"].as_str().unwrap().to_string();
+        assert_ne!(id, id2, "改了文本，标识随之改变");
+        assert_eq!(call(&ctx, "update_task", json!({ "id": id, "text": "x" }))["isError"], true, "旧标识失效");
+
+        let s = ok(&ctx, "set_task_status", json!({ "id": id2, "status": "doing" }))["task"].clone();
+        assert_eq!(s["status"], "doing");
+        assert_eq!(call(&ctx, "set_task_status", json!({ "id": id2, "status": "done" }))["isError"], true);
+
+        ok(&ctx, "write_note", json!({ "id": id2, "content": "# Plan\n- draft" }));
+        assert_eq!(ok(&ctx, "read_note", json!({ "id": id2 }))["note"], "# Plan\n- draft\n");
+
+        let moved = ok(&ctx, "move_task", json!({ "id": id2, "position": 5 }));
+        assert_eq!(moved["position"], 1);
+        assert_eq!(read_lines(&ctx.dir.join(TODO_FILE))[1].contains("weekly"), true);
+
+        let d = ok(&ctx, "complete_task", json!({ "id": id2 }))["task"].clone();
+        assert_eq!(d["status"], "done");
+        assert_eq!(d["has_note"], true);
+        let all = ok(&ctx, "list_tasks", json!({ "include_done": true }));
+        assert_eq!(all["tasks"].as_array().unwrap().len(), 1);
+        assert_eq!(all["done"][0]["id"], id2);
+
+        let r = ok(&ctx, "restore_task", json!({ "id": id2 }))["task"].clone();
+        assert_eq!(r["status"], "todo");
+        let key = load_tasks(&ctx.dir).pop().unwrap().note.unwrap();
+        assert!(notes_dir(&ctx.dir).join(format!("{key}.md")).is_file());
+        ok(&ctx, "delete_task", json!({ "id": id2 }));
+        assert!(!notes_dir(&ctx.dir).join(format!("{key}.md")).exists(), "笔记随任务删除");
+        assert_eq!(load_tasks(&ctx.dir).len(), 1);
+        let _ = fs::remove_dir_all(&ctx.dir);
+    }
+
+    fn http(addr: SocketAddr, auth: Option<&str>, body: &str) -> String {
+        let mut s = TcpStream::connect(addr).unwrap();
+        let auth = auth.map(|k| format!("Authorization: Bearer {k}\r\n")).unwrap_or_default();
+        write!(
+            s,
+            "POST /mcp HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n{auth}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        out
+    }
+
+    #[test]
+    fn http_auth_and_allowlist() {
+        let ctx = Arc::new(test_ctx("http"));
+        let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        let cfg = McpConfig { enabled: true, port: 0, key: new_key(), ..McpConfig::default() };
+        let r = start(&cfg, ctx.clone()).unwrap();
+        assert!(http(r.addr, None, ping).starts_with("HTTP/1.1 401"));
+        assert!(http(r.addr, Some("ttd_wrong_key_0000000"), ping).starts_with("HTTP/1.1 401"));
+        let good = http(r.addr, Some(&cfg.key), ping);
+        assert!(good.starts_with("HTTP/1.1 200") && good.contains(r#""result":{}"#), "{good}");
+        let note = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+        assert!(http(r.addr, Some(&cfg.key), note).starts_with("HTTP/1.1 202"));
+        let port = r.addr.port();
+        r.stop();
+
+        // 重启在同一端口（端口已释放）；白名单不含本机时一律 403
+        let cfg = McpConfig { port, allowlist: vec!["10.0.0.0/8".into()], ..cfg };
+        let r = start(&cfg, ctx.clone()).unwrap();
+        assert!(http(r.addr, Some(&cfg.key), ping).starts_with("HTTP/1.1 403"));
+        r.stop();
+        let _ = fs::remove_dir_all(&ctx.dir);
+    }
+}

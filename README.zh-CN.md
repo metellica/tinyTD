@@ -31,7 +31,7 @@
 - ❌ **不适合**：需要手机端、需要多台电脑同时使用并实时同步、需要团队协作或分派任务。
 - ❌ **不适合**：需要提醒、截止日期、日程安排的长期计划管理。
 
-tinyTD 不内置同步，也没有账号和服务器。如果确实要在几台电脑之间轮流使用，请先看「[多台电脑使用](#多台电脑使用)」。
+tinyTD 不内置同步，也没有账号和云端服务（只有一个可选、默认关闭的本机 MCP 服务，见「[MCP：让 AI agent 管理任务](#mcp让-ai-agent-管理任务)」）。如果确实要在几台电脑之间轮流使用，请先看「[多台电脑使用](#多台电脑使用)」。
 
 ## 下载
 
@@ -55,7 +55,8 @@ tinyTD 不内置同步，也没有账号和服务器。如果确实要在几台�
 | 恢复 | 已完成列表里点 `↩` |
 | 清空已完成 | 右上角「清空」（二次确认）；筛选某个项目时只清空该项目的已完成任务 |
 | 唤起 / 收起 | 全局热键（默认 `Ctrl+K`，可在设置中修改），或单击托盘图标；重复启动程序也会唤起已运行的窗口（单实例） |
-| 设置 | 右上角 ⚙：全局热键、关闭按钮行为（最小化到任务栏 / 隐藏到托盘 / 直接退出，默认最小化到任务栏）、暂停 / 继续时展开笔记、浅色/深色/跟随系统、中文/English、字体与字号 |
+| 设置 | 右上角 ⚙：全局热键、关闭按钮行为（最小化到任务栏 / 隐藏到托盘 / 直接退出，默认最小化到任务栏）、暂停 / 继续时展开笔记、浅色/深色/跟随系统、中文/English、字体与字号、MCP 服务 |
+| 交给 AI agent | 可选：在设置里开启 MCP 服务（默认关闭），Claude Code、Codex、Copilot 等 agent 就能增删改查任务和笔记，界面实时刷新。见「[MCP：让 AI agent 管理任务](#mcp让-ai-agent-管理任务)」 |
 | 退出 | 取决于「关闭按钮行为」设置；右键托盘图标 →「退出」随时可真正退出 |
 
 - 🕒 **时间留痕**：每条任务记录「创建时间」与「最后修改时间」，完成时记录「完成时间」，都以小字显示在任务下方。
@@ -75,6 +76,7 @@ tinyTD 不内置同步，也没有账号和服务器。如果确实要在几台�
 - `todo.txt` —— 进行中任务，**行序即任务顺序**
 - `done.txt` —— 已完成任务（按完成先后追加）
 - `settings.json` —— 界面设置（设置面板自动维护）
+- `mcp.json` —— MCP 服务设置，含 API Key（开启过 MCP 服务后才有）
 - `notes/<编号>.md` —— 任务笔记（Markdown，任务行上带 `note:<编号>`），图片存放在 `notes/<编号>/`；删除任务或清空已完成时一并删除
 
 > 需要便携，或想把数据放到其他位置（如网盘、git 仓库）时，设置环境变量 `TINYTD_DATA_DIR` 即可把数据目录指到任意文件夹，例如：
@@ -119,6 +121,41 @@ tinyTD 按「一台电脑使用」设计，不内置同步。把数据目录放�
 - 使用网盘时，请把数据文件夹设为「始终保留在此设备上」。如果文件只是按需下载的占位文件或被网盘锁住，应用可能读取失败，严重时会丢失数据。
 - 使用 git 时，todo.txt 一行一个任务，按行合并比较友好，还能保留历史；但 `notes/` 里的图片会让仓库逐渐变大。
 
+## MCP：让 AI agent 管理任务
+
+tinyTD 内置一个可选的 [MCP](https://modelcontextprotocol.io) 服务，Claude Code、Codex、GitHub Copilot、Cursor、Claude.ai 等 agent 可以通过它增删改查任务和笔记。**默认关闭**，在「设置 → MCP 服务」中开启。
+
+- **地址**：`http://<监听地址>:<端口>/mcp`，默认 `http://127.0.0.1:7711/mcp`（Streamable HTTP，只响应 POST，不提供 SSE 推送）
+- **认证**：API Key，第一次开启时自动生成。客户端在请求头里带 `Authorization: Bearer <key>`（也可以用 `X-API-Key: <key>`）。设置里可以复制，也可以重新生成（旧 Key 立即失效）
+- **IP 白名单**：每行一个 IP 或网段（如 `192.168.1.0/24`），名单以外的请求一律拒绝（返回 403）；默认只允许本机 `127.0.0.1`、`::1`。按 TCP 连接的来源地址判断，不看 `X-Forwarded-For`
+- **工具**：`list_tasks`、`add_task`、`update_task`、`set_task_status`（开始 / 暂停）、`complete_task`、`restore_task`、`delete_task`、`move_task`、`read_note`、`write_note`。任务 `id` 由创建时间和文本生成，改了文本就会变，以最近一次返回的为准
+- agent 改动后界面立即刷新（正在拖动或确认删除时会等操作结束再刷新）。正在看的笔记被 agent 改写时：没有未保存的编辑就直接载入新内容；有的话保留你正在编辑的内容，它会覆盖 agent 的修改
+- 服务只在 tinyTD 运行时可用。配置（含 API Key）保存在数据目录的 `mcp.json`，**数据目录放进 git 或网盘时请把它排除**
+
+客户端配置示例（服务运行时，在设置里点 `{}` 可直接复制）：
+
+```json
+{
+  "mcpServers": {
+    "tinytd": {
+      "type": "http",
+      "url": "http://127.0.0.1:7711/mcp",
+      "headers": { "Authorization": "Bearer <你的 API Key>" }
+    }
+  }
+}
+```
+
+Codex（`~/.codex/config.toml`）：
+
+```toml
+[mcp_servers.tinytd]
+url = "http://127.0.0.1:7711/mcp"
+bearer_token_env_var = "TINYTD_MCP_KEY"   # 在这个环境变量里放 API Key
+```
+
+**远程访问**：把监听地址改为 `0.0.0.0`（或某块网卡的 IP），再把对方的 IP / 网段加入白名单。首次监听非本机地址时，系统防火墙可能会弹出提示。服务本身是明文 HTTP，跨公网时请走 Tailscale、WireGuard 等 VPN，或 Cloudflare Tunnel 这类带 HTTPS 的隧道，不要直接在路由器上做端口映射。Claude.ai 等云端 agent 只能访问公网 HTTPS 地址，需要用隧道暴露；隧道程序从本机转发过来的请求来源是 `127.0.0.1`，这时白名单拦不住，安全全靠 API Key。ChatGPT 的连接器只支持 OAuth，暂时无法接入。
+
 ## 从源码构建
 
 依赖：Rust stable，以及各平台的 WebView 运行环境：
@@ -133,7 +170,7 @@ cargo build --release
 # 产物：src-tauri/target/release/tinytd（Windows 为 tinytd.exe）
 ```
 
-日常开发：`cargo test`（todo.txt 解析与设置逻辑的单元测试）。安装 tauri-cli 后运行 `cargo tauri build` 可生成安装包：Windows 为 NSIS，macOS 为 app / dmg，Linux 为 deb / AppImage（见 `src-tauri/tauri.*.conf.json`）。
+日常开发：`cargo test`（todo.txt 解析、设置逻辑与 MCP 服务的单元测试）。安装 tauri-cli 后运行 `cargo tauri build` 可生成安装包：Windows 为 NSIS，macOS 为 app / dmg，Linux 为 deb / AppImage（见 `src-tauri/tauri.*.conf.json`）。
 
 - `.github/workflows/ci.yml`：每次推送在三个平台上跑测试与构建
 - `.github/workflows/release.yml`：推送 `v*` tag（如 `git tag v0.1.1 && git push origin v0.1.1`）自动打包并发布到 Releases；发版前先同步修改 `tauri.conf.json` 与 `Cargo.toml` 的版本号
@@ -158,6 +195,7 @@ tinyTD/
 │  ├─ icons/               应用图标
 │  └─ src/
 │     ├─ lib.rs            todo.txt 解析 + invoke 命令 + 单元测试
+│     ├─ mcp.rs            可选的 MCP 服务（HTTP、API Key、IP 白名单、工具）
 │     └─ main.rs           入口
 ├─ .github/workflows/      CI 与发布
 ├─ docs/screenshots/       README 截图
@@ -198,6 +236,6 @@ tinyTD/
 ## 设计取舍
 
 - **不做**：提醒/通知、优先级、截止日期，也不做「项目管理」（没有项目设置、颜色、嵌套）——在快节奏工作里，你需要的是一个「2 秒记完一件事」的地方，而不是又一个日程管理软件。
-- **不做同步**：没有账号、服务器和手机端。它是一台电脑上的工作速记本，数据就是本地文本文件；需要跨电脑时交给网盘或 git，见「[多台电脑使用](#多台电脑使用)」。- **做了**：一键快速输入、拖拽排序、修改留痕、完成列表可回看/可恢复、可选的 todo.txt `+项目` 标记（区分工作 / 生活 / 某次旅行，记任务时不多一步）、纯文本随时可迁移。
+- **不做同步**：没有账号、云端服务器和手机端。它是一台电脑上的工作速记本，数据就是本地文本文件；需要跨电脑时交给网盘或 git，见「[多台电脑使用](#多台电脑使用)」。- **做了**：一键快速输入、拖拽排序、修改留痕、完成列表可回看/可恢复、可选的 todo.txt `+项目` 标记（区分工作 / 生活 / 某次旅行，记任务时不多一步）、纯文本随时可迁移。
 
 License: MIT

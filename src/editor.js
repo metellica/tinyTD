@@ -569,5 +569,5 @@ const NoteEditor = (() => {
     codeTools(ed, { toast, fold });
   }
 
-  return { attach, decorate, noteSrc, placeCaret, placeholderLine, insertStamp, dropEmptyStamp };
+  return { attach, decorate, noteSrc, placeCaret, placeholderLine, insertStamp, dropEmptyStamp, copyText };
 })();

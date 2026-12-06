@@ -8,10 +8,12 @@
 //! - 时间格式：`YYYY-MM-DD` 或 `YYYY-MM-DDTHH:MM`（本地时间），行序即任务顺序
 //! - 笔记：`notes/<编号>.md`（Markdown），其中的图片存放在 `notes/<编号>/`
 
+mod mcp;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
 use tauri::menu::{Menu, MenuItem};
@@ -31,11 +33,12 @@ const NOTE_SCHEME: &str = "tdnote";
 const NOTE_IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp"];
 const NOTE_IMAGE_MAX: usize = 20 * 1024 * 1024;
 
-/// 运行时状态：数据目录 + 文件读写锁 + 用户设置
+/// 运行时状态：数据目录 + 文件读写锁（界面与 MCP 服务共用）+ 用户设置 + MCP 服务
 pub struct AppData {
     dir: PathBuf,
-    lock: Mutex<()>,
+    lock: Arc<Mutex<()>>,
     settings: Mutex<Settings>,
+    mcp: Mutex<mcp::Service>,
 }
 
 /// 托盘菜单项句柄，切换语言时用来更新文字
@@ -599,6 +602,204 @@ fn image_mime(name: &str) -> &'static str {
     }
 }
 
+// ---------- 数据操作（调用方须已持有数据锁；界面命令与 MCP 共用） ----------
+
+const NOT_FOUND: &str = "任务不存在，可能刚被修改，请刷新后重试";
+
+/// todo.txt 一行一个任务：换行等控制字符换成空格，去掉首尾空白
+fn clean_text(text: &str) -> R<String> {
+    let text: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let text = text.trim().to_string();
+    if text.is_empty() {
+        return Err("内容不能为空".into());
+    }
+    Ok(text)
+}
+
+fn add_task_at(dir: &Path, text: &str) -> R<Task> {
+    let text = clean_text(text)?;
+    let created = now_ts();
+    let line = ActiveLine {
+        text: text.clone(),
+        created: Some(created.clone()),
+        ..ActiveLine::default()
+    };
+    append_line(&dir.join(TODO_FILE), &line.to_line())?;
+    let id = read_lines(&dir.join(TODO_FILE)).len().saturating_sub(1);
+    Ok(Task {
+        id,
+        projects: projects_of(&text),
+        text,
+        created,
+        modified: None,
+        doing: None,
+        spent: None,
+        note: None,
+        has_note: false,
+    })
+}
+
+fn update_task_at(dir: &Path, id: usize, text: &str) -> R<()> {
+    let text = clean_text(text)?;
+    let path = dir.join(TODO_FILE);
+    let mut lines = read_lines(&path);
+    let mut l = parse_active_line(lines.get(id).ok_or(NOT_FOUND)?);
+    l.text = text;
+    l.modified = Some(now_ts());
+    lines[id] = l.to_line();
+    write_lines(&path, &lines)
+}
+
+fn set_status_at(dir: &Path, id: usize, status: &str) -> R<()> {
+    let path = dir.join(TODO_FILE);
+    let mut lines = read_lines(&path);
+    let mut l = parse_active_line(lines.get(id).ok_or(NOT_FOUND)?);
+    l.set_status(status, &now_ts())?;
+    lines[id] = l.to_line();
+    write_lines(&path, &lines)
+}
+
+/// 删除待办；连同笔记一起删掉，返回被删笔记的编号
+fn remove_task_at(dir: &Path, id: usize) -> R<Option<String>> {
+    let path = dir.join(TODO_FILE);
+    let mut lines = read_lines(&path);
+    if id >= lines.len() {
+        return Err(NOT_FOUND.into());
+    }
+    let line = lines.remove(id);
+    write_lines(&path, &lines)?;
+    let key = note_of_line(&line, false);
+    if let Some(k) = &key {
+        remove_note(dir, k);
+    }
+    Ok(key)
+}
+
+/// 把第 `from` 行移动到「原数组的第 `to` 个插槽」（0..=len，指向移动前的下标空间）
+fn move_task_at(dir: &Path, from: usize, to: usize) -> R<()> {
+    let path = dir.join(TODO_FILE);
+    let mut lines = read_lines(&path);
+    if from >= lines.len() || to > lines.len() {
+        return Err("位置无效".into());
+    }
+    if from != to && to != from + 1 {
+        let item = lines.remove(from);
+        let insert_at = if to > from { to - 1 } else { to };
+        lines.insert(insert_at.min(lines.len()), item);
+    }
+    write_lines(&path, &lines)
+}
+
+fn complete_task_at(dir: &Path, id: usize) -> R<()> {
+    let todo = dir.join(TODO_FILE);
+    let mut lines = read_lines(&todo);
+    if id >= lines.len() {
+        return Err(NOT_FOUND.into());
+    }
+    let mut line = lines.remove(id);
+    write_lines(&todo, &lines)?;
+    let now = now_ts();
+    // 进行中的任务：把当前这一段计入累计用时
+    let mut l = parse_active_line(&line);
+    if l.doing.is_some() {
+        l.fold_doing(&now);
+        line = l.to_line();
+    }
+    append_line(&dir.join(DONE_FILE), &format!("x {now} {line}"))
+}
+
+fn restore_task_at(dir: &Path, id: usize) -> R<()> {
+    let done = dir.join(DONE_FILE);
+    let mut lines = read_lines(&done);
+    if id >= lines.len() {
+        return Err(NOT_FOUND.into());
+    }
+    let line = lines.remove(id);
+    write_lines(&done, &lines)?;
+    let (_, orig) = split_done_line(&line);
+    let l = parse_active_line(&orig);
+    // 恢复后回到普通待办：清掉进行中 / 累计用时，笔记保留
+    let restored = ActiveLine {
+        text: l.text,
+        created: l.created,
+        modified: Some(now_ts()),
+        note: l.note,
+        ..ActiveLine::default()
+    };
+    append_line(&dir.join(TODO_FILE), &restored.to_line())
+}
+
+/// 删除已完成任务；连同笔记一起删掉，返回被删笔记的编号
+fn delete_done_at(dir: &Path, id: usize) -> R<Option<String>> {
+    let path = dir.join(DONE_FILE);
+    let mut lines = read_lines(&path);
+    if id >= lines.len() {
+        return Err(NOT_FOUND.into());
+    }
+    let line = lines.remove(id);
+    write_lines(&path, &lines)?;
+    let key = note_of_line(&line, true);
+    if let Some(k) = &key {
+        remove_note(dir, k);
+    }
+    Ok(key)
+}
+
+/// 取得第 `id` 行任务的笔记编号；没有时分配一个并写回该行（不算修改，不更新 mod:）
+fn note_key_at(dir: &Path, done: bool, id: usize) -> R<String> {
+    let path = dir.join(if done { DONE_FILE } else { TODO_FILE });
+    let mut lines = read_lines(&path);
+    let line = lines.get(id).ok_or(NOT_FOUND)?;
+    if let Some(key) = note_of_line(line, done) {
+        return Ok(key);
+    }
+    let key = new_note_key(dir);
+    lines[id] = if done {
+        let (completed, orig) = split_done_line(line);
+        let mut l = parse_active_line(&orig);
+        l.note = Some(key.clone());
+        match completed {
+            Some(c) => format!("x {c} {}", l.to_line()),
+            None => format!("x {}", l.to_line()),
+        }
+    } else {
+        let mut l = parse_active_line(line);
+        l.note = Some(key.clone());
+        l.to_line()
+    };
+    write_lines(&path, &lines)?;
+    Ok(key)
+}
+
+/// 保存笔记正文；内容为空则删除文件。`prune` 时顺带清理不再引用的图片。
+/// 返回「有没有笔记」是否因此改变
+fn write_note_at(dir: &Path, key: &str, content: &str, prune: bool) -> R<bool> {
+    check_note_key(key)?;
+    if !note_referenced(dir, key) {
+        return Err("笔记所属的任务已被删除".into());
+    }
+    let nd = notes_dir(dir);
+    let file = nd.join(format!("{key}.md"));
+    let existed = file.is_file();
+    if content.trim().is_empty() {
+        let _ = fs::remove_file(&file);
+    } else {
+        fs::create_dir_all(&nd).map_err(|e| format!("写入失败：{e}"))?;
+        let mut body = content.trim_end().to_string();
+        body.push('\n');
+        fs::write(&file, body).map_err(|e| format!("写入失败：{e}"))?;
+    }
+    if prune {
+        prune_note_images(dir, key, content);
+    }
+    Ok(existed != file.is_file())
+}
+
+fn read_note_at(dir: &Path, key: &str) -> R<String> {
+    check_note_key(key)?;
+    Ok(fs::read_to_string(notes_dir(dir).join(format!("{key}.md"))).unwrap_or_default())
+}
+
 fn guard<'a, 'r>(state: &'a State<'r, AppData>) -> R<MutexGuard<'a, ()>> {
     state.lock.lock().map_err(|_| "内部锁异常".to_string())
 }
@@ -619,155 +820,73 @@ fn list_done(state: State<AppData>) -> R<Vec<DoneTask>> {
 
 #[tauri::command]
 fn add_task(state: State<AppData>, text: String) -> R<Task> {
-    let text = text.trim().to_string();
-    if text.is_empty() {
-        return Err("内容不能为空".into());
-    }
+    clean_text(&text)?;
     let _g = guard(&state)?;
-    let created = now_ts();
-    let line = ActiveLine {
-        text: text.clone(),
-        created: Some(created.clone()),
-        ..ActiveLine::default()
-    };
-    append_line(&state.dir.join(TODO_FILE), &line.to_line())?;
-    let id = read_lines(&state.dir.join(TODO_FILE)).len().saturating_sub(1);
-    Ok(Task {
-        id,
-        projects: projects_of(&text),
-        text,
-        created,
-        modified: None,
-        doing: None,
-        spent: None,
-        note: None,
-        has_note: false,
-    })
+    add_task_at(&state.dir, &text)
 }
 
+/// 界面按行号操作，但文件可能刚被 MCP 改过：按 行号 + 创建时间 + 原文本 核对，行序变了就按后两者找回
+fn locate(dir: &Path, done: bool, id: usize, created: &str, text: &str) -> R<usize> {
+    let lines = read_lines(&dir.join(if done { DONE_FILE } else { TODO_FILE }));
+    locate_line(&lines, done, id, created, text).ok_or_else(|| NOT_FOUND.to_string())
+}
+
+/// `created` + `orig`（修改前的文本）用来确认是同一个任务
 #[tauri::command]
-fn update_task(state: State<AppData>, id: usize, text: String) -> R<()> {
-    let text = text.trim().to_string();
-    if text.is_empty() {
-        return Err("内容不能为空".into());
-    }
+fn update_task(state: State<AppData>, id: usize, created: String, orig: String, text: String) -> R<()> {
+    clean_text(&text)?;
     let _g = guard(&state)?;
-    let path = state.dir.join(TODO_FILE);
-    let mut lines = read_lines(&path);
-    if id >= lines.len() {
-        return Err("任务不存在，可能刚被修改，请刷新后重试".into());
-    }
-    let mut l = parse_active_line(&lines[id]);
-    l.text = text;
-    l.modified = Some(now_ts());
-    lines[id] = l.to_line();
-    write_lines(&path, &lines)
+    let id = locate(&state.dir, false, id, &created, &orig)?;
+    update_task_at(&state.dir, id, &text)
 }
 
 /// 切换进行中 / 已暂停（status 为 "doing" 或 "paused"）；只是状态变化，不更新 mod:
 #[tauri::command]
-fn set_status(state: State<AppData>, id: usize, status: String) -> R<()> {
+fn set_status(state: State<AppData>, id: usize, created: String, text: String, status: String) -> R<()> {
     let _g = guard(&state)?;
-    let path = state.dir.join(TODO_FILE);
-    let mut lines = read_lines(&path);
-    if id >= lines.len() {
-        return Err("任务不存在，可能刚被修改，请刷新后重试".into());
-    }
-    let mut l = parse_active_line(&lines[id]);
-    l.set_status(&status, &now_ts())?;
-    lines[id] = l.to_line();
-    write_lines(&path, &lines)
+    let id = locate(&state.dir, false, id, &created, &text)?;
+    set_status_at(&state.dir, id, &status)
 }
 
 #[tauri::command]
-fn remove_task(app: AppHandle, state: State<AppData>, id: usize) -> R<()> {
+fn remove_task(app: AppHandle, state: State<AppData>, id: usize, created: String, text: String) -> R<()> {
     let _g = guard(&state)?;
-    let path = state.dir.join(TODO_FILE);
-    let mut lines = read_lines(&path);
-    if id >= lines.len() {
-        return Err("任务不存在，可能刚被修改，请刷新后重试".into());
-    }
-    let line = lines.remove(id);
-    write_lines(&path, &lines)?;
-    if let Some(key) = note_of_line(&line, false) {
-        remove_note(&state.dir, &key);
+    let id = locate(&state.dir, false, id, &created, &text)?;
+    if let Some(key) = remove_task_at(&state.dir, id)? {
         notify_note_deleted(&app, &key);
     }
     Ok(())
 }
 
-/// 把第 `from` 行移动到「原数组的第 `to` 个插槽」（0..=len，指向移动前的下标空间）
+/// `to` 是基于界面所见行序的插槽：被拖动的任务不在原位（行序已变）时放弃，让界面刷新后重来
 #[tauri::command]
-fn move_task(state: State<AppData>, from: usize, to: usize) -> R<()> {
+fn move_task(state: State<AppData>, from: usize, to: usize, created: String, text: String) -> R<()> {
     let _g = guard(&state)?;
-    let path = state.dir.join(TODO_FILE);
-    let mut lines = read_lines(&path);
-    if from >= lines.len() || to > lines.len() {
-        return Err("位置无效".into());
+    if locate(&state.dir, false, from, &created, &text)? != from {
+        return Err(NOT_FOUND.into());
     }
-    if from != to && to != from + 1 {
-        let item = lines.remove(from);
-        let insert_at = if to > from { to - 1 } else { to };
-        lines.insert(insert_at.min(lines.len()), item);
-    }
-    write_lines(&path, &lines)
+    move_task_at(&state.dir, from, to)
 }
 
 #[tauri::command]
-fn complete_task(state: State<AppData>, id: usize) -> R<()> {
+fn complete_task(state: State<AppData>, id: usize, created: String, text: String) -> R<()> {
     let _g = guard(&state)?;
-    let todo = state.dir.join(TODO_FILE);
-    let mut lines = read_lines(&todo);
-    if id >= lines.len() {
-        return Err("任务不存在，可能刚被修改，请刷新后重试".into());
-    }
-    let mut line = lines.remove(id);
-    write_lines(&todo, &lines)?;
-    let now = now_ts();
-    // 进行中的任务：把当前这一段计入累计用时
-    let mut l = parse_active_line(&line);
-    if l.doing.is_some() {
-        l.fold_doing(&now);
-        line = l.to_line();
-    }
-    append_line(&state.dir.join(DONE_FILE), &format!("x {now} {line}"))
+    let id = locate(&state.dir, false, id, &created, &text)?;
+    complete_task_at(&state.dir, id)
 }
 
 #[tauri::command]
-fn restore_task(state: State<AppData>, id: usize) -> R<()> {
+fn restore_task(state: State<AppData>, id: usize, created: String, text: String) -> R<()> {
     let _g = guard(&state)?;
-    let done = state.dir.join(DONE_FILE);
-    let mut lines = read_lines(&done);
-    if id >= lines.len() {
-        return Err("任务不存在，可能刚被修改，请刷新后重试".into());
-    }
-    let line = lines.remove(id);
-    write_lines(&done, &lines)?;
-    let (_, orig) = split_done_line(&line);
-    let l = parse_active_line(&orig);
-    // 恢复后回到普通待办：清掉进行中 / 累计用时，笔记保留
-    let restored = ActiveLine {
-        text: l.text,
-        created: l.created,
-        modified: Some(now_ts()),
-        note: l.note,
-        ..ActiveLine::default()
-    };
-    append_line(&state.dir.join(TODO_FILE), &restored.to_line())
+    let id = locate(&state.dir, true, id, &created, &text)?;
+    restore_task_at(&state.dir, id)
 }
 
 #[tauri::command]
-fn delete_done(app: AppHandle, state: State<AppData>, id: usize) -> R<()> {
+fn delete_done(app: AppHandle, state: State<AppData>, id: usize, created: String, text: String) -> R<()> {
     let _g = guard(&state)?;
-    let path = state.dir.join(DONE_FILE);
-    let mut lines = read_lines(&path);
-    if id >= lines.len() {
-        return Err("任务不存在，可能刚被修改，请刷新后重试".into());
-    }
-    let line = lines.remove(id);
-    write_lines(&path, &lines)?;
-    if let Some(key) = note_of_line(&line, true) {
-        remove_note(&state.dir, &key);
+    let id = locate(&state.dir, true, id, &created, &text)?;
+    if let Some(key) = delete_done_at(&state.dir, id)? {
         notify_note_deleted(&app, &key);
     }
     Ok(())
@@ -826,36 +945,16 @@ fn note_key(
         "done" => true,
         _ => return Err("参数无效".into()),
     };
-    let path = state.dir.join(if done { DONE_FILE } else { TODO_FILE });
-    let mut lines = read_lines(&path);
-    let id = locate_line(&lines, done, id, &created, &text)
-        .ok_or("任务不存在，可能刚被修改，请刷新后重试")?;
-    if let Some(key) = note_of_line(&lines[id], done) {
-        return Ok(key);
-    }
-    let key = new_note_key(&state.dir);
-    lines[id] = if done {
-        let (completed, orig) = split_done_line(&lines[id]);
-        let mut l = parse_active_line(&orig);
-        l.note = Some(key.clone());
-        match completed {
-            Some(c) => format!("x {c} {}", l.to_line()),
-            None => format!("x {}", l.to_line()),
-        }
-    } else {
-        let mut l = parse_active_line(&lines[id]);
-        l.note = Some(key.clone());
-        l.to_line()
-    };
-    write_lines(&path, &lines)?;
-    Ok(key)
+    let lines = read_lines(&state.dir.join(if done { DONE_FILE } else { TODO_FILE }));
+    let id = locate_line(&lines, done, id, &created, &text).ok_or(NOT_FOUND)?;
+    note_key_at(&state.dir, done, id)
 }
 
 #[tauri::command]
 fn read_note(state: State<AppData>, key: String) -> R<String> {
     check_note_key(&key)?;
     let _g = guard(&state)?;
-    Ok(fs::read_to_string(notes_dir(&state.dir).join(format!("{key}.md"))).unwrap_or_default())
+    read_note_at(&state.dir, &key)
 }
 
 /// 保存笔记正文；内容为空则删除文件。`prune` 时顺带清理不再引用的图片（关闭笔记时）。
@@ -870,24 +969,8 @@ fn write_note(
 ) -> R<()> {
     check_note_key(&key)?;
     let _g = guard(&state)?;
-    if !note_referenced(&state.dir, &key) {
-        return Err("笔记所属的任务已被删除".into());
-    }
-    let nd = notes_dir(&state.dir);
-    let file = nd.join(format!("{key}.md"));
-    let existed = file.is_file();
-    if content.trim().is_empty() {
-        let _ = fs::remove_file(&file);
-    } else {
-        fs::create_dir_all(&nd).map_err(|e| format!("写入失败：{e}"))?;
-        let mut body = content.trim_end().to_string();
-        body.push('\n');
-        fs::write(&file, body).map_err(|e| format!("写入失败：{e}"))?;
-    }
-    if prune {
-        prune_note_images(&state.dir, &key, &content);
-    }
-    if window.label() != "main" && existed != file.is_file() {
+    let changed = write_note_at(&state.dir, &key, &content, prune)?;
+    if window.label() != "main" && changed {
         let _ = window.emit_to("main", "note-saved", &key);
     }
     Ok(())
@@ -969,6 +1052,55 @@ fn set_settings(app: AppHandle, state: State<AppData>, settings: Settings) -> R<
 #[tauri::command]
 fn data_dir(state: State<AppData>) -> R<String> {
     Ok(state.dir.to_string_lossy().into_owned())
+}
+
+#[derive(Serialize)]
+struct McpView {
+    config: mcp::McpConfig,
+    status: mcp::McpStatus,
+}
+
+fn mcp_view(svc: &mcp::Service) -> McpView {
+    McpView { config: svc.config.clone(), status: svc.status() }
+}
+
+#[tauri::command]
+fn get_mcp(state: State<AppData>) -> R<McpView> {
+    let svc = state.mcp.lock().map_err(|_| "内部锁异常".to_string())?;
+    Ok(mcp_view(&svc))
+}
+
+/// 保存 MCP 设置，有变化时重启服务。API key 由后端生成，界面不能直接修改。
+/// 异步执行：停止 / 绑定端口可能要等一会儿，不能卡住界面
+#[tauri::command]
+async fn set_mcp(
+    state: State<'_, AppData>,
+    enabled: bool,
+    host: String,
+    port: u16,
+    allowlist: Vec<String>,
+) -> R<McpView> {
+    let mut svc = state.mcp.lock().map_err(|_| "内部锁异常".to_string())?;
+    let next = mcp::checked(mcp::McpConfig { enabled, host, port, allowlist, key: svc.config.key.clone() })?;
+    if next == svc.config && (svc.status().running || !next.enabled) {
+        return Ok(mcp_view(&svc));
+    }
+    mcp::save_config(&state.dir, &next)?;
+    svc.config = next;
+    svc.apply();
+    Ok(mcp_view(&svc))
+}
+
+/// 重新生成 API key：旧 key 立即失效
+#[tauri::command]
+async fn reset_mcp_key(state: State<'_, AppData>) -> R<McpView> {
+    let mut svc = state.mcp.lock().map_err(|_| "内部锁异常".to_string())?;
+    let mut next = svc.config.clone();
+    next.key = mcp::new_key();
+    mcp::save_config(&state.dir, &next)?;
+    svc.config = next;
+    svc.apply();
+    Ok(mcp_view(&svc))
 }
 
 // 异步执行：macOS 上会等待 `open` 退出，避免阻塞主线程
@@ -1294,10 +1426,29 @@ pub fn run() {
             app.manage(TrayItems { show, quit });
 
             apply_native(app.handle(), &settings);
+            let lock = Arc::new(Mutex::new(()));
+            // MCP 服务改了数据：通知界面刷新，笔记窗口重新载入 / 随任务删除而关闭
+            let handle = app.handle().clone();
+            let notify = move |fx: &mcp::Effects| {
+                for key in &fx.deleted {
+                    notify_note_deleted(&handle, key);
+                }
+                for key in &fx.notes {
+                    let label = note_window_label(key);
+                    if handle.get_webview_window(&label).is_some() {
+                        let _ = handle.emit_to(label.as_str(), "note-changed", key);
+                    }
+                }
+                let _ = handle.emit_to("main", "data-changed", fx);
+            };
+            let ctx = Arc::new(mcp::Ctx { dir: dir.clone(), lock: lock.clone(), notify: Box::new(notify) });
+            let mut service = mcp::Service::new(mcp::load_config(&dir), ctx);
+            service.apply();
             app.manage(AppData {
                 dir,
-                lock: Mutex::new(()),
+                lock,
                 settings: Mutex::new(settings),
+                mcp: Mutex::new(service),
             });
             Ok(())
         })
@@ -1320,6 +1471,9 @@ pub fn run() {
             get_settings,
             set_settings,
             data_dir,
+            get_mcp,
+            set_mcp,
+            reset_mcp_key,
             open_data_dir,
             open_link,
             open_note_image,

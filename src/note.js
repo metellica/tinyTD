@@ -134,6 +134,24 @@ async function start() {
     gone = true;
     win?.destroy();
   });
+  // agent 通过 MCP 改写了这篇笔记：没有未保存的编辑就载入新内容，否则保留正在编辑的
+  listen('note-changed', async (e) => {
+    if (e.payload !== sess.key) return;
+    if (sess.dirty) return toast(tr('noteChangedKeep'));
+    let md;
+    try {
+      md = await invoke('read_note', { key: sess.key });
+    } catch (err) {
+      return toast(tErr(err), true);
+    }
+    if (sess.dirty) return;
+    const focused = ed.contains(document.activeElement);
+    sess.stamp = sess.orig = null;
+    if (md.trim()) ed.innerHTML = MD.toHtml(md, NoteEditor.noteSrc);
+    else ed.replaceChildren(NoteEditor.placeholderLine());
+    if (focused) NoteEditor.placeCaret(ed, true);
+    toast(tr('noteUpdated'));
+  });
 }
 
 setLang('zh');
