@@ -86,15 +86,15 @@ It contains:
 
 ```text
 todo.txt:
-2026-11-25T16:09 Reply to the client's email
-2026-11-25T16:12 Fix login page bug mod:2026-11-25T18:02
-2026-11-25T16:20 Refactor login module doing:2026-11-27T10:30 spent:45
-2026-11-25T16:30 Tidy up meeting notes spent:20
-2026-11-25T16:40 Hook up payment callback spent:130 note:mi2x8k0a
-2026-11-26T09:10 Book hotel +JapanTrip
+2026-11-25T16:09 Reply to the client's email id:3f9a1c
+2026-11-25T16:12 Fix login page bug id:b72e04 mod:2026-11-25T18:02
+2026-11-25T16:20 Refactor login module id:5c1d88 doing:2026-11-27T10:30 spent:45
+2026-11-25T16:30 Tidy up meeting notes id:e0a6f2 spent:20
+2026-11-25T16:40 Hook up payment callback id:91b3d7 spent:130 note:mi2x8k0a
+2026-11-26T09:10 Book hotel +JapanTrip id:4d02ab
 
 done.txt:
-x 2026-11-25T20:15 2026-11-25T16:09 Write weekly report spent:75 mod:2026-11-25T17:40
+x 2026-11-25T20:15 2026-11-25T16:09 Write weekly report id:a8c5e9 spent:75 mod:2026-11-25T17:40
 
 notes/mi2x8k0a.md:
 ### ⏸ 2026-11-27 18:40
@@ -103,13 +103,14 @@ Waiting on Zhang for the /refund API doc, branch **feat/pay-cb**
 ```
 
 - Each line starts with the created time (`YYYY-MM-DDTHH:MM`, local time; classic date-only `YYYY-MM-DD` todo.txt lines are also accepted)
+- `id:` is the task ID: a 6-character hex code generated on creation, unique across to-do and done, and unchanged by edits, reordering, completing or restoring. Hover a task to see `#3f9a1c` at the end of its small text; click it to copy `tinytd:3f9a1c` (Shift+click to include the title), then tell your agent "complete tinytd:3f9a1c". The `tinytd` part is what tells the agent to use tinyTD's tools. Lines you add by hand get one the next time the list is read
 - `mod:` marks the last-modified time (only present after the text was actually changed)
 - `doing:` means in progress and records when the current session started; `spent:` is the minutes accumulated before it. `doing:` present = in progress; only `spent:` = paused
 - On completion the running session is added to `spent:`, so the time shown in Done excludes paused time; restoring a task clears both
 - `note:` links the task to its notes file; the note supports a Markdown subset (`#` headings, `-` / `1.` lists, bold, italic, strikethrough, code, links, images), other formatting is dropped
 - Completed lines start with `x <completed time>`, following the todo.txt convention
 - `+project` is the todo.txt project marker: a whitespace-separated word starting with `+` followed by a letter (CJK included). It stays in the text; the list shows it in small text under the title
-- One gotcha: avoid ending a task's text with something shaped exactly like `mod:<timestamp>`, `doing:<timestamp>`, `spent:<number>` or `note:<id>`, since it would be parsed as a marker
+- One gotcha: avoid ending a task's text with something shaped exactly like `mod:<timestamp>`, `doing:<timestamp>`, `spent:<number>`, `note:<id>` or `id:<id>`, since it would be parsed as a marker
 
 ### Multiple computers
 
@@ -128,7 +129,7 @@ tinyTD has an optional built-in [MCP](https://modelcontextprotocol.io) server, s
 - **URL**: `http://<listen address>:<port>/mcp`, by default `http://127.0.0.1:7711/mcp` (Streamable HTTP, POST only, no SSE stream)
 - **Auth**: an API key, generated the first time you turn the server on. Clients send `Authorization: Bearer <key>` (or `X-API-Key: <key>`). You can copy or regenerate it in Settings; regenerating revokes the old key immediately
 - **IP allowlist**: one IP or range (e.g. `192.168.1.0/24`) per line; requests from any other address are rejected with 403. By default only this computer (`127.0.0.1`, `::1`) is allowed. The check uses the TCP peer address and ignores `X-Forwarded-For`
-- **Tools**: `list_tasks`, `add_task`, `update_task`, `set_task_status` (start / pause), `complete_task`, `restore_task`, `delete_task`, `move_task`, `read_note`, `write_note`. A task `id` is derived from its creation time and text, so it changes when the text changes; use the latest one returned
+- **Tools**: `list_tasks`, `add_task`, `update_task`, `set_task_status` (start / pause), `complete_task`, `restore_task`, `delete_task`, `move_task`, `read_note`, `write_note`. Tasks are referred to by their stable short `id` (e.g. `3f9a1c`); forms like `tinytd:3f9a1c`, `#3f9a1c` and `tinytd://task/3f9a1c` are accepted as is
 - The window refreshes as soon as an agent changes something (it waits while you are dragging or confirming a delete). If an agent rewrites the note you have open, the new content is loaded unless you have unsaved edits; in that case your edits are kept and will overwrite the agent's change
 - The server only runs while tinyTD is running. Its settings, including the API key, live in `mcp.json` in the data directory; **exclude it if the data directory is in git or a cloud drive**
 

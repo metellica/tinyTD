@@ -409,7 +409,22 @@ function metaEl(t, withCompleted) {
   const line = metaLine(t, withCompleted);
   if (line) parts.push(line);
   parts.forEach((p, i) => meta.append(i ? ' · ' : '', p));
+  if (t.uid) meta.append(' ', uidTag(t));
   return meta;
+}
+
+// 任务 ID：悬停 / 展开时显示；单击复制 tinytd:ID，Shift+单击连标题一起复制（发给 agent 用）
+function uidTag(t) {
+  const tag = document.createElement('span');
+  tag.className = 'uid';
+  tag.textContent = `#${t.uid}`;
+  tag.title = tr('copyId');
+  tag.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const ref = `tinytd:${t.uid}`;
+    copyAndToast(e.shiftKey ? `${ref} ${t.text}` : ref, tr('idCopied', ref));
+  });
+  return tag;
 }
 
 // 有笔记的任务：标题右侧一个淡灰小标记（不显示内容）
@@ -448,7 +463,7 @@ function cardParts(row, body) {
 function onRowClick(row, scope, t) {
   row.addEventListener('click', (e) => {
     if (row.classList.contains('expanded')) return;
-    if (e.composedPath().some((n) => n.matches?.('.check, .handle, .act, .proj'))) return;
+    if (e.composedPath().some((n) => n.matches?.('.check, .handle, .act, .proj, .uid'))) return;
     const onText = e.composedPath().some((n) => n.matches?.('.text'));
     openCard(scope, t, { focus: onText && scope === 'todo' ? 'title' : 'note' });
   });

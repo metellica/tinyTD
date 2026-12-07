@@ -306,6 +306,17 @@ header { display: flex; align-items: center; gap: 8px; padding: 14px 14px 0; }
   font-variant-numeric: tabular-nums;
 }
 
+.uid {
+  visibility: hidden;
+  margin-left: 8px;
+  padding: 0 3px;
+  border-radius: 4px;
+  font-family: ui-monospace, 'Cascadia Mono', Consolas, Menlo, monospace;
+  cursor: copy;
+}
+.row:hover .uid, .row.expanded .uid { visibility: visible; }
+.uid:hover { color: var(--accent); background: var(--surface-2); }
+
 .edit {
   width: 100%;
   height: calc(var(--fs) * 1.6 + 2px);

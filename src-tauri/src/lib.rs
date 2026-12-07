@@ -2,14 +2,16 @@
 //!
 //! 数据格式（纯文本，每行一个任务，可直接用任何编辑器修改、可同步、可 grep）：
 //!
-//! - 待办：`<创建时间> <任务文本> [doing:<本段开始时间>] [spent:<累计分钟>] [note:<笔记编号>] [mod:<最后修改时间>]`
-//! - 已完成：`x <完成时间> <创建时间> <任务文本> [spent:<累计分钟>] [note:<笔记编号>] [mod:<最后修改时间>]`
+//! - 待办：`<创建时间> <任务文本> id:<任务 ID> [doing:<本段开始时间>] [spent:<累计分钟>] [note:<笔记编号>] [mod:<最后修改时间>]`
+//! - 已完成：`x <完成时间> <创建时间> <任务文本> id:<任务 ID> [spent:<累计分钟>] [note:<笔记编号>] [mod:<最后修改时间>]`
+//! - 任务 ID：6 位十六进制短码，在待办与已完成中唯一，改文本、排序、完成、恢复都不变（给人和 agent 指代任务用）
 //! - 状态：有 `doing:` 为进行中；只有 `spent:` 为已暂停；都没有为普通待办
 //! - 时间格式：`YYYY-MM-DD` 或 `YYYY-MM-DDTHH:MM`（本地时间），行序即任务顺序
 //! - 笔记：`notes/<编号>.md`（Markdown），其中的图片存放在 `notes/<编号>/`
 
 mod mcp;
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -153,7 +155,10 @@ fn apply_native(app: &AppHandle, s: &Settings) {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Task {
+    /// 行号（界面内部用，随排序、删除变化）
     pub id: usize,
+    /// 任务 ID（稳定的短码，给人和 agent 用）
+    pub uid: String,
     pub text: String,
     pub created: String,
     pub modified: Option<String>,
@@ -172,6 +177,7 @@ pub struct Task {
 #[derive(Debug, Clone, Serialize)]
 pub struct DoneTask {
     pub id: usize,
+    pub uid: String,
     pub text: String,
     pub created: String,
     pub completed: String,
@@ -260,6 +266,8 @@ fn looks_like_ts(s: &str) -> bool {
 #[derive(Debug, Default, PartialEq)]
 struct ActiveLine {
     text: String,
+    /// 任务 ID
+    uid: Option<String>,
     created: Option<String>,
     modified: Option<String>,
     /// 本段进行中的开始时间
@@ -275,13 +283,47 @@ fn valid_note_key(s: &str) -> bool {
     (4..=16).contains(&s.len()) && s.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
 }
 
+/// 任务 ID：4~16 位小写字母或数字（自动生成的是 6 位十六进制；手工写的放宽一些）
+fn valid_task_id(s: &str) -> bool {
+    valid_note_key(s)
+}
+
+/// 把用户 / agent 给的 ID 规整成文件里的写法：转小写，去掉 `tinytd:` / `tinytd://task/` / `ttd:` / `#` 等前缀，
+/// 只取第一个词（复制时可能连标题一起，如 `tinytd:a3f9c2 写周报`）
+fn normalize_task_id(s: &str) -> String {
+    let s = s.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+    let mut r = s.as_str();
+    for p in ["tinytd://task/", "tinytd://", "tinytd:", "ttd://task/", "ttd://", "ttd:"] {
+        if let Some(x) = r.strip_prefix(p) {
+            r = x;
+            break;
+        }
+    }
+    r.trim_start_matches('#').trim_end_matches('/').to_string()
+}
+
+/// 生成不在 `taken` 里的新任务 ID：6 位随机十六进制
+fn new_task_id(taken: &HashSet<String>) -> String {
+    loop {
+        let mut b = [0u8; 3];
+        getrandom::fill(&mut b).expect("系统随机数不可用");
+        let id: String = b.iter().map(|x| format!("{x:02x}")).collect();
+        if !taken.contains(&id) {
+            return id;
+        }
+    }
+}
+
 /// 解析待办行
 fn parse_active_line(line: &str) -> ActiveLine {
     let mut rest = line.trim_end();
-    // 行尾的 doing: / spent: / note: / mod: 标记，顺序不限（手工编辑可能产生多个，各取最后一个写入的）
-    let (mut modified, mut doing, mut spent, mut note) = (None, None, None, None);
+    // 行尾的 id: / doing: / spent: / note: / mod: 标记，顺序不限（手工编辑可能产生多个，各取最后一个写入的）
+    let (mut uid, mut modified, mut doing, mut spent, mut note) = (None, None, None, None, None);
     while let Some((head, tail)) = rest.rsplit_once(' ') {
-        let ok = if let Some(v) = tail.strip_prefix("mod:").filter(|v| looks_like_ts(v)) {
+        let ok = if let Some(v) = tail.strip_prefix("id:").filter(|v| valid_task_id(v)) {
+            uid.get_or_insert_with(|| v.to_string());
+            true
+        } else if let Some(v) = tail.strip_prefix("mod:").filter(|v| looks_like_ts(v)) {
             modified.get_or_insert_with(|| v.to_string());
             true
         } else if let Some(v) = tail.strip_prefix("doing:").filter(|v| looks_like_ts(v)) {
@@ -308,7 +350,7 @@ fn parse_active_line(line: &str) -> ActiveLine {
         }
         _ => (rest.to_string(), None),
     };
-    ActiveLine { text, created, modified, doing, spent, note }
+    ActiveLine { text, uid, created, modified, doing, spent, note }
 }
 
 impl ActiveLine {
@@ -316,6 +358,10 @@ impl ActiveLine {
     fn to_line(&self) -> String {
         let created = self.created.clone().unwrap_or_else(now_ts);
         let mut line = format!("{created} {}", self.text);
+        if let Some(u) = &self.uid {
+            line.push_str(" id:");
+            line.push_str(u);
+        }
         if let Some(d) = &self.doing {
             line.push_str(" doing:");
             line.push_str(d);
@@ -416,6 +462,7 @@ fn load_tasks(dir: &Path) -> Vec<Task> {
             let l = parse_active_line(line);
             Task {
                 id,
+                uid: l.uid.unwrap_or_default(),
                 projects: projects_of(&l.text),
                 text: l.text,
                 created: l.created.unwrap_or_default(),
@@ -442,6 +489,7 @@ fn load_done(dir: &Path) -> Vec<DoneTask> {
             }
             DoneTask {
                 id,
+                uid: l.uid.unwrap_or_default(),
                 projects: projects_of(&l.text),
                 text: l.text,
                 created: l.created.unwrap_or_default(),
@@ -619,8 +667,10 @@ fn clean_text(text: &str) -> R<String> {
 fn add_task_at(dir: &Path, text: &str) -> R<Task> {
     let text = clean_text(text)?;
     let created = now_ts();
+    let uid = new_task_id(&task_ids(dir));
     let line = ActiveLine {
         text: text.clone(),
+        uid: Some(uid.clone()),
         created: Some(created.clone()),
         ..ActiveLine::default()
     };
@@ -628,6 +678,7 @@ fn add_task_at(dir: &Path, text: &str) -> R<Task> {
     let id = read_lines(&dir.join(TODO_FILE)).len().saturating_sub(1);
     Ok(Task {
         id,
+        uid,
         projects: projects_of(&text),
         text,
         created,
@@ -721,6 +772,7 @@ fn restore_task_at(dir: &Path, id: usize) -> R<()> {
     // 恢复后回到普通待办：清掉进行中 / 累计用时，笔记保留
     let restored = ActiveLine {
         text: l.text,
+        uid: l.uid,
         created: l.created,
         modified: Some(now_ts()),
         note: l.note,
@@ -754,21 +806,70 @@ fn note_key_at(dir: &Path, done: bool, id: usize) -> R<String> {
         return Ok(key);
     }
     let key = new_note_key(dir);
-    lines[id] = if done {
-        let (completed, orig) = split_done_line(line);
-        let mut l = parse_active_line(&orig);
-        l.note = Some(key.clone());
-        match completed {
-            Some(c) => format!("x {c} {}", l.to_line()),
-            None => format!("x {}", l.to_line()),
-        }
-    } else {
-        let mut l = parse_active_line(line);
-        l.note = Some(key.clone());
-        l.to_line()
-    };
+    lines[id] = edit_line(line, done, |l| l.note = Some(key.clone()));
     write_lines(&path, &lines)?;
     Ok(key)
+}
+
+/// 改写一行待办（`done = false`）或已完成（`done = true`）里的字段，保留完成时间
+fn edit_line(line: &str, done: bool, f: impl FnOnce(&mut ActiveLine)) -> String {
+    if !done {
+        let mut l = parse_active_line(line);
+        f(&mut l);
+        return l.to_line();
+    }
+    let (completed, orig) = split_done_line(line);
+    let mut l = parse_active_line(&orig);
+    f(&mut l);
+    match completed {
+        Some(c) => format!("x {c} {}", l.to_line()),
+        None => format!("x {}", l.to_line()),
+    }
+}
+
+/// 待办与已完成里已有的全部任务 ID
+fn task_ids(dir: &Path) -> HashSet<String> {
+    [(TODO_FILE, false), (DONE_FILE, true)]
+        .iter()
+        .flat_map(|&(file, done)| read_lines(&dir.join(file)).into_iter().map(move |l| (l, done)))
+        .filter_map(|(l, done)| uid_of_line(&l, done))
+        .collect()
+}
+
+fn uid_of_line(line: &str, done: bool) -> Option<String> {
+    if done {
+        parse_active_line(&split_done_line(line).1).uid
+    } else {
+        parse_active_line(line).uid
+    }
+}
+
+/// 给没有 ID（旧数据、手工添加）或 ID 重复（手工复制的行，保留先出现的）的任务补上 ID；
+/// 只在确有改动时写文件，不算修改（不更新 mod:）
+fn ensure_ids(dir: &Path) -> R<()> {
+    let files = [(TODO_FILE, false), (DONE_FILE, true)];
+    let mut all: Vec<Vec<String>> = files.iter().map(|(f, _)| read_lines(&dir.join(f))).collect();
+    let mut taken = task_ids(dir);
+    let mut seen = HashSet::new();
+    for (&(file, done), lines) in files.iter().zip(all.iter_mut()) {
+        let mut changed = false;
+        for line in lines.iter_mut() {
+            if let Some(u) = uid_of_line(line, done) {
+                if seen.insert(u) {
+                    continue;
+                }
+            }
+            let u = new_task_id(&taken);
+            taken.insert(u.clone());
+            seen.insert(u.clone());
+            *line = edit_line(line, done, |l| l.uid = Some(u));
+            changed = true;
+        }
+        if changed {
+            write_lines(&dir.join(file), lines)?;
+        }
+    }
+    Ok(())
 }
 
 /// 保存笔记正文；内容为空则删除文件。`prune` 时顺带清理不再引用的图片。
@@ -809,12 +910,14 @@ fn guard<'a, 'r>(state: &'a State<'r, AppData>) -> R<MutexGuard<'a, ()>> {
 #[tauri::command]
 fn list_tasks(state: State<AppData>) -> R<Vec<Task>> {
     let _g = guard(&state)?;
+    ensure_ids(&state.dir)?;
     Ok(load_tasks(&state.dir))
 }
 
 #[tauri::command]
 fn list_done(state: State<AppData>) -> R<Vec<DoneTask>> {
     let _g = guard(&state)?;
+    ensure_ids(&state.dir)?;
     Ok(load_done(&state.dir))
 }
 
@@ -1777,6 +1880,53 @@ mod tests {
         assert_eq!(locate_line(&lines, false, 0, "2026-11-25T11:00", "别的任务"), None);
         let done: Vec<String> = vec!["x 2026-11-27T10:00 2026-11-25T10:00 写周报 spent:3".into()];
         assert_eq!(locate_line(&done, true, 5, "2026-11-25T10:00", "写周报"), Some(0));
+    }
+
+    #[test]
+    fn task_ids_are_assigned_once_and_kept() {
+        let dir = std::env::temp_dir().join(format!("tinytd-ids-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // 旧数据没有 ID；手工复制的行 ID 重复
+        fs::write(
+            dir.join(TODO_FILE),
+            "2026-11-25T10:00 写周报 spent:5\n2026-11-25T11:00 对接 id:abc123\n2026-11-25T12:00 对接副本 id:abc123\n",
+        )
+        .unwrap();
+        fs::write(dir.join(DONE_FILE), "x 2026-11-27T10:00 2026-11-25T09:00 订酒店 id:ABC123\n").unwrap();
+        ensure_ids(&dir).unwrap();
+        let tasks = load_tasks(&dir);
+        let done = load_done(&dir);
+        assert_eq!(tasks[1].uid, "abc123", "先出现的保留");
+        let mut all: Vec<&str> = tasks.iter().map(|t| t.uid.as_str()).chain(done.iter().map(|t| t.uid.as_str())).collect();
+        assert!(all.iter().all(|u| u.len() >= 4 && valid_task_id(u)), "{all:?}");
+        assert_eq!(done[0].text, "订酒店 id:ABC123", "大写不是合法标记，留在正文里");
+        assert!(read_lines(&dir.join(DONE_FILE))[0].starts_with("x 2026-11-27T10:00 2026-11-25T09:00 "));
+        assert_eq!(tasks[0].spent, Some(5));
+        assert_eq!(tasks[0].modified, None, "补 ID 不算修改");
+        all.sort_unstable();
+        all.dedup();
+        assert_eq!(all.len(), 4, "全部唯一");
+
+        // 已经齐全：不改文件；ID 在改文本、完成、恢复后不变
+        let before = fs::read_to_string(dir.join(TODO_FILE)).unwrap();
+        ensure_ids(&dir).unwrap();
+        assert_eq!(fs::read_to_string(dir.join(TODO_FILE)).unwrap(), before);
+        let uid = tasks[0].uid.clone();
+        update_task_at(&dir, 0, "写月报").unwrap();
+        complete_task_at(&dir, 0).unwrap();
+        assert_eq!(load_done(&dir).pop().unwrap().uid, uid);
+        restore_task_at(&dir, 1).unwrap();
+        let t = load_tasks(&dir).pop().unwrap();
+        assert_eq!((t.uid.as_str(), t.text.as_str()), (uid.as_str(), "写月报"));
+        let added = add_task_at(&dir, "新任务").unwrap();
+        assert_eq!(added.uid.len(), 6);
+        assert_eq!(load_tasks(&dir).pop().unwrap().uid, added.uid);
+        assert_eq!(normalize_task_id(" #A3F9C2 "), "a3f9c2");
+        for s in ["tinytd:a3f9c2", "TinyTD:#a3f9c2", "tinytd://task/a3f9c2/", "ttd://a3f9c2", "tinytd:a3f9c2 写周报"] {
+            assert_eq!(normalize_task_id(s), "a3f9c2", "{s}");
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

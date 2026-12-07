@@ -25,9 +25,10 @@ const MAX_BODY: u64 = 4 * 1024 * 1024;
 const PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
 const INSTRUCTIONS: &str = "tinyTD is the user's personal to-do list (plain todo.txt files). \
-Call list_tasks first: every task has an opaque `id` that you pass to the other tools. \
-The id is derived from the task's creation time and text, so it changes when the text is edited; \
-use the id returned by the last call. A word like `+Work` in the text is a project tag. \
+Call list_tasks first: every task has a short `id` (6 hex chars, e.g. `a3f9c2`) that you pass to the other tools. \
+The id is stable: it does not change when the task is edited, reordered, completed or restored. \
+The user copies ids from the app as `tinytd:a3f9c2` (sometimes followed by the task title); when you see that, \
+it refers to a task here, and you can pass it to the tools as is. A word like `+Work` in the text is a project tag. \
 Status is `todo`, `doing` (timer running) or `paused`; completed tasks are in the done list. \
 Notes are Markdown. Keep task text short, one line.";
 
@@ -476,7 +477,10 @@ const TOOL_NAMES: &[&str] = &[
 ];
 
 fn tool_defs() -> Value {
-    let id = json!({ "type": "string", "description": "Task id from list_tasks" });
+    let id = json!({
+        "type": "string",
+        "description": "Task id, e.g. a3f9c2, from list_tasks. The user refers to tasks as tinytd:a3f9c2 (or #a3f9c2); those forms are accepted as is."
+    });
     let obj = |props: Value, required: &[&str]| json!({ "type": "object", "properties": props, "required": required });
     let write = |read_only: bool, destructive: bool| {
         json!({ "readOnlyHint": read_only, "destructiveHint": destructive, "openWorldHint": false })
@@ -485,7 +489,7 @@ fn tool_defs() -> Value {
         {
             "name": "list_tasks",
             "title": "List tasks",
-            "description": "List to-do tasks in their order (in-progress and paused ones included), optionally the done list too. Returns ids for the other tools.",
+            "description": "List the user's tinyTD to-do tasks in their order (in-progress and paused ones included), optionally the done list too. Returns ids (e.g. a3f9c2; the user writes them as tinytd:a3f9c2) for the other tools.",
             "inputSchema": obj(json!({
                 "project": { "type": "string", "description": "Only tasks tagged +project (with or without the +)" },
                 "include_done": { "type": "boolean", "description": "Also return completed tasks (default false)" }
@@ -505,7 +509,7 @@ fn tool_defs() -> Value {
         {
             "name": "update_task",
             "title": "Edit task text",
-            "description": "Replace the text of a to-do task. Returns the task with its new id.",
+            "description": "Replace the text of a to-do task. Returns the updated task (its id stays the same).",
             "inputSchema": obj(json!({ "id": id, "text": { "type": "string", "description": "New task text" } }), &["id", "text"]),
             "annotations": write(false, false)
         },
@@ -561,16 +565,6 @@ fn tool_defs() -> Value {
     ])
 }
 
-/// 任务标识：创建时间 + 文本的哈希。行号会随排序、删除变化，不能直接给 agent 用
-fn task_ref(created: &str, text: &str) -> String {
-    let mut h: u32 = 0x811c_9dc5;
-    for b in text.bytes() {
-        h ^= u32::from(b);
-        h = h.wrapping_mul(0x0100_0193);
-    }
-    format!("{created}#{h:08x}")
-}
-
 fn task_json(t: &Task) -> Value {
     let status = if t.doing.is_some() {
         "doing"
@@ -580,7 +574,7 @@ fn task_json(t: &Task) -> Value {
         "todo"
     };
     let mut v = json!({
-        "id": task_ref(&t.created, &t.text),
+        "id": t.uid,
         "position": t.id,
         "text": t.text,
         "status": status,
@@ -603,7 +597,7 @@ fn task_json(t: &Task) -> Value {
 
 fn done_json(t: &DoneTask) -> Value {
     let mut v = json!({
-        "id": task_ref(&t.created, &t.text),
+        "id": t.uid,
         "text": t.text,
         "status": "done",
         "projects": t.projects,
@@ -621,21 +615,17 @@ fn done_json(t: &DoneTask) -> Value {
 }
 
 fn not_found(id: &str) -> String {
-    format!("Task not found: {id}. It may have been changed; call list_tasks to get current ids.")
+    format!("Task not found: {id}. Call list_tasks (with include_done) to see current ids.")
 }
 
 fn find_todo(dir: &Path, id: &str) -> R<Task> {
-    load_tasks(dir)
-        .into_iter()
-        .find(|t| task_ref(&t.created, &t.text) == id)
-        .ok_or_else(|| not_found(id))
+    let id = normalize_task_id(id);
+    load_tasks(dir).into_iter().find(|t| t.uid == id).ok_or_else(|| not_found(&id))
 }
 
 fn find_done(dir: &Path, id: &str) -> R<DoneTask> {
-    load_done(dir)
-        .into_iter()
-        .find(|t| task_ref(&t.created, &t.text) == id)
-        .ok_or_else(|| not_found(id))
+    let id = normalize_task_id(id);
+    load_done(dir).into_iter().find(|t| t.uid == id).ok_or_else(|| not_found(&id))
 }
 
 /// 在待办和已完成里找任务 -> (是否已完成, 行号, 笔记编号)
@@ -658,6 +648,7 @@ fn changed() -> Effects {
 
 /// 执行工具；调用方须已持有数据锁
 fn run_tool(dir: &Path, name: &str, args: &Map<String, Value>) -> R<(Value, Effects)> {
+    ensure_ids(dir)?;
     match name {
         "list_tasks" => {
             let project = args
@@ -719,8 +710,8 @@ fn run_tool(dir: &Path, name: &str, args: &Map<String, Value>) -> R<(Value, Effe
             Ok((json!({ "task": task_json(&t) }), changed()))
         }
         "delete_task" => {
-            let id = arg_str(args, "id")?;
-            let (done, line, _) = find_any(dir, id)?;
+            let id = normalize_task_id(arg_str(args, "id")?);
+            let (done, line, _) = find_any(dir, &id)?;
             let key = if done { delete_done_at(dir, line)? } else { remove_task_at(dir, line)? };
             let fx = Effects { changed: true, deleted: key.into_iter().collect(), ..Effects::default() };
             Ok((json!({ "deleted": id }), fx))
@@ -735,11 +726,11 @@ fn run_tool(dir: &Path, name: &str, args: &Map<String, Value>) -> R<(Value, Effe
             let pos = usize::try_from(position).unwrap_or(usize::MAX).min(len.saturating_sub(1));
             let to = if pos <= t.id { pos } else { pos + 1 };
             move_task_at(dir, t.id, to)?;
-            Ok((json!({ "id": task_ref(&t.created, &t.text), "position": pos }), changed()))
+            Ok((json!({ "id": t.uid, "position": pos }), changed()))
         }
         "read_note" => {
-            let id = arg_str(args, "id")?;
-            let (_, _, key) = find_any(dir, id)?;
+            let id = normalize_task_id(arg_str(args, "id")?);
+            let (_, _, key) = find_any(dir, &id)?;
             let note = match key {
                 Some(k) => read_note_at(dir, &k)?,
                 None => String::new(),
@@ -747,9 +738,9 @@ fn run_tool(dir: &Path, name: &str, args: &Map<String, Value>) -> R<(Value, Effe
             Ok((json!({ "id": id, "note": note }), Effects::default()))
         }
         "write_note" => {
-            let id = arg_str(args, "id")?;
+            let id = normalize_task_id(arg_str(args, "id")?);
             let content = arg_str(args, "content")?;
-            let (done, line, key) = find_any(dir, id)?;
+            let (done, line, key) = find_any(dir, &id)?;
             if key.is_none() && content.trim().is_empty() {
                 return Ok((json!({ "id": id, "has_note": false }), Effects::default()));
             }
@@ -857,9 +848,10 @@ mod tests {
         let id = listed["tasks"][0]["id"].as_str().unwrap().to_string();
 
         let u = ok(&ctx, "update_task", json!({ "id": id, "text": "write weekly report +Work" }))["task"].clone();
-        let id2 = u["id"].as_str().unwrap().to_string();
-        assert_ne!(id, id2, "改了文本，标识随之改变");
-        assert_eq!(call(&ctx, "update_task", json!({ "id": id, "text": "x" }))["isError"], true, "旧标识失效");
+        assert_eq!(u["id"], id.as_str(), "改文本不改 ID");
+        let id2 = format!("tinytd:{} write weekly report", id.to_uppercase());
+        assert_eq!(ok(&ctx, "list_tasks", json!({}))["tasks"][0]["text"], "write weekly report +Work");
+        assert_eq!(call(&ctx, "update_task", json!({ "id": "000000", "text": "x" }))["isError"], true);
 
         let s = ok(&ctx, "set_task_status", json!({ "id": id2, "status": "doing" }))["task"].clone();
         assert_eq!(s["status"], "doing");
@@ -877,10 +869,11 @@ mod tests {
         assert_eq!(d["has_note"], true);
         let all = ok(&ctx, "list_tasks", json!({ "include_done": true }));
         assert_eq!(all["tasks"].as_array().unwrap().len(), 1);
-        assert_eq!(all["done"][0]["id"], id2);
+        assert_eq!(all["done"][0]["id"], id.as_str(), "完成后 ID 不变");
 
         let r = ok(&ctx, "restore_task", json!({ "id": id2 }))["task"].clone();
         assert_eq!(r["status"], "todo");
+        assert_eq!(r["id"], id.as_str(), "恢复后 ID 不变");
         let key = load_tasks(&ctx.dir).pop().unwrap().note.unwrap();
         assert!(notes_dir(&ctx.dir).join(format!("{key}.md")).is_file());
         ok(&ctx, "delete_task", json!({ "id": id2 }));
