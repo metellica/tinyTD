@@ -1,9 +1,14 @@
 // 笔记编辑器：主窗口（卡片 / 全屏）与独立笔记窗口共用
-// 负责粘贴、拖入图片、行首快捷格式、代码块、图片查看器；何时保存由调用方决定。
+// 负责粘贴、拖入图片和文件、行首快捷格式、代码块、图片查看器、文件预览；何时保存由调用方决定。
 const NoteEditor = (() => {
   const call = (cmd, args, opts) => window.__TAURI__.core.invoke(cmd, args, opts);
   const noteSrc = (rel) => window.__TAURI__?.core?.convertFileSrc?.(rel, 'tdnote') ?? rel;
   const IMG_EXT = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp' };
+  const IMAGE_MAX = 20 * 1024 * 1024; // 与后端一致；更大的图片按普通文件存
+  const FILE_MAX = 50 * 1024 * 1024;
+  // 点击时在应用内预览的文本类文件（无扩展名的也先按文本试）
+  const TEXT_EXT =
+    /^(|md|markdown|txt|text|log|out|csv|tsv|json|jsonl|yaml|yml|toml|ini|cfg|conf|env|properties|xml|html?|svg|css|scss|less|js|mjs|cjs|ts|tsx|jsx|vue|py|rb|go|rs|java|kt|swift|c|h|cc|cpp|hpp|cs|php|lua|r|sh|bash|zsh|ps1|bat|cmd|sql|diff|patch|proto|graphql|gradle|dockerfile)$/;
   const LANG = /^[\w+#.-]{0,20}$/;
   const FOLD_LINES = 10; // 超过这么多行的代码块在小窗里默认折叠
   const MONO = /font-family:[^;"']*(monospace|consolas|menlo|monaco|courier|cascadia|jetbrains|fira code|source code)/i;
@@ -16,6 +21,7 @@ const NoteEditor = (() => {
     x: '<path d="M6 6l12 12M18 6L6 18"/>',
     prev: '<path d="M15 5l-7 7 7 7"/>',
     next: '<path d="M9 5l7 7-7 7"/>',
+    folder: '<path d="M3.5 7.5A1.5 1.5 0 0 1 5 6h4l2 2h8a1.5 1.5 0 0 1 1.5 1.5v8A1.5 1.5 0 0 1 19 19H5a1.5 1.5 0 0 1-1.5-1.5z"/>',
   };
 
   function localTs(d = new Date()) {
@@ -66,13 +72,13 @@ const NoteEditor = (() => {
     if (!h || !h.isConnected) return;
     const added = [];
     for (let n = h.nextSibling; n && !c.orig.has(n); n = n.nextSibling) added.push(n);
-    const hasContent = (n) => n.textContent.trim() || n.nodeName === 'IMG' || n.querySelector?.('img');
+    const hasContent = (n) => n.textContent.trim() || n.nodeName === 'IMG' || n.querySelector?.('img, .att');
     if (added.some(hasContent)) return;
     [h, ...added].forEach((n) => n.remove());
     if (c.touched) c.dirty = true;
   }
 
-  /* ---------- 图片：粘贴 / 拖入后存到 notes/<编号>/，正文里只记相对路径 ---------- */
+  /* ---------- 图片 / 文件：粘贴、拖入、选择后复制到 notes/<编号>/，正文里只记相对路径 ---------- */
 
   async function imageBytes(file) {
     const ext = IMG_EXT[file.type];
@@ -87,7 +93,17 @@ const NoteEditor = (() => {
     return { ext: 'png', bytes: new Uint8Array(await blob.arrayBuffer()) };
   }
 
-  const imageFiles = (list) => [...list].filter((f) => f && f.type.startsWith('image/'));
+  // 按图片显示的：位图（svg 等按普通文件存）且不太大
+  const asImage = (f) => f.type.startsWith('image/') && f.type !== 'image/svg+xml' && f.size <= IMAGE_MAX;
+
+  async function fileBytes(file) {
+    if (file.size > FILE_MAX) throw '文件过大（上限 50 MB）';
+    try {
+      return new Uint8Array(await file.arrayBuffer());
+    } catch {
+      throw '不能添加空文件或文件夹'; // 拖入的文件夹读不出内容
+    }
+  }
 
   /* ---------- 代码块 ---------- */
 
@@ -338,7 +354,7 @@ const NoteEditor = (() => {
         if (act === 'close') close();
         else if (act === 'prev') show(idx - 1);
         else if (act === 'next') show(idx + 1);
-        else if (act === 'open') call('open_note_image', { rel: list[idx].rel }).catch(() => {});
+        else if (act === 'open') call('open_note_file', { rel: list[idx].rel }).catch(() => {});
       });
       root.addEventListener('wheel', (e) => {
         e.preventDefault();
@@ -407,6 +423,95 @@ const NoteEditor = (() => {
     return { open };
   })();
 
+  /* ---------- 文本 / Markdown 文件预览：只读，Esc 关闭 ---------- */
+
+  const TextViewer = (() => {
+    let root, title, body, more, rel;
+
+    function close() {
+      root.hidden = true;
+      body.replaceChildren();
+    }
+
+    function build() {
+      root = document.createElement('div');
+      root.className = 'viewer text-viewer keep-card';
+      root.hidden = true;
+      root.innerHTML =
+        `<div class="text-panel"><div class="text-head"><span class="text-title"></span>` +
+        `<button class="viewer-btn" data-act="reveal">${svg(ICON.folder)}</button>` +
+        `<button class="viewer-btn" data-act="open">${svg(ICON.open)}</button>` +
+        `<button class="viewer-btn" data-act="close">${svg(ICON.x)}</button></div>` +
+        `<div class="text-body"><div class="doc-view"></div><div class="text-more" hidden></div></div></div>`;
+      document.body.appendChild(root);
+      title = root.querySelector('.text-title');
+      body = root.querySelector('.doc-view');
+      more = root.querySelector('.text-more');
+      root.addEventListener('click', (e) => {
+        if (e.target === root) return close(); // 点面板外的空白处关闭
+        const act = e.target.closest?.('button')?.dataset.act;
+        if (act === 'close') close();
+        else if (act === 'open') call('open_note_file', { rel }).catch(() => {});
+        else if (act === 'reveal') call('reveal_note_file', { rel }).catch(() => {});
+        else if (e.target.closest('a') && (e.ctrlKey || e.metaKey)) {
+          e.preventDefault();
+          call('open_link', { url: e.target.closest('a').getAttribute('href') }).catch(() => {});
+        } else if (e.target.closest('a')) e.preventDefault();
+      });
+      window.addEventListener(
+        'keydown',
+        (e) => {
+          if (root.hidden || e.key !== 'Escape') return;
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          close();
+        },
+        true,
+      );
+    }
+
+    function open(file, name, { text, truncated }) {
+      if (!root) build();
+      rel = file;
+      title.textContent = name;
+      root.querySelector('[data-act="open"]').title = tr('viewerOpen');
+      root.querySelector('[data-act="reveal"]').title = tr('fileReveal');
+      root.querySelector('[data-act="close"]').title = tr('close');
+      if (/\.(md|markdown)$/.test(file)) {
+        body.className = 'doc-view';
+        body.innerHTML = MD.toHtml(text, () => '');
+        body.querySelectorAll('img[src=""], .att').forEach((n) => n.replaceWith(n.nodeName === 'IMG' ? n.dataset.src : n.textContent)); // 指向别处的路径在这里无效
+      } else {
+        body.className = 'doc-view plain';
+        body.textContent = text;
+      }
+      more.hidden = !truncated;
+      more.textContent = tr('fileTruncated');
+      root.hidden = false;
+      root.querySelector('.text-body').scrollTop = 0;
+    }
+
+    return { open };
+  })();
+
+  /** 点击笔记里的文件：文本类在应用内预览，其他交给系统程序；reveal 时在文件夹中定位 */
+  async function openFile(chip, reveal, toast) {
+    const rel = chip.dataset.src;
+    try {
+      if (reveal) return void (await call('reveal_note_file', { rel }));
+      if (TEXT_EXT.test(chip.dataset.ext || '')) {
+        try {
+          return TextViewer.open(rel, chip.textContent, await call('read_note_text', { rel }));
+        } catch (e) {
+          if (String(e) !== '不是文本文件') throw e;
+        }
+      }
+      if (!(await call('open_note_file', { rel }))) toast(tr('fileRevealed'));
+    } catch (e) {
+      toast(tErr(e), true);
+    }
+  }
+
   /* ---------- 行首快捷格式 ---------- */
 
   // 行首输入 - / 1. / # 再按空格：列表或标题；``` 再按空格或回车：代码块
@@ -445,39 +550,83 @@ const NoteEditor = (() => {
   /**
    * 给编辑器挂上交互。hooks：
    * - session()：当前编辑会话（无则返回 null，编辑器不响应）
-   * - ensureKey(session)：确保有笔记编号并返回它（插图时才需要）
+   * - ensureKey(session)：确保有笔记编号并返回它（插入图片 / 文件时才需要）
    * - changed()：内容变了（调用方负责保存）
    * - toast(msg, isErr)
    * - fold：长代码块是否折叠（小窗用）
+   * 返回 { pickFiles }：弹出选择文件对话框，选中的文件插在光标处
    */
   function attach(ed, { session, ensureKey, changed, toast, fold = false }) {
     document.execCommand('defaultParagraphSeparator', false, 'div');
 
-    async function insertImages(files) {
-      const s = session();
-      if (!s) return;
+    // 记住编辑器里最后的光标，点「添加文件」按钮后文件仍插在那里
+    let lastRange = null;
+    document.addEventListener('selectionchange', () => {
       const sel = getSelection();
-      const range = sel.rangeCount && ed.contains(sel.anchorNode) ? sel.getRangeAt(0).cloneRange() : null;
+      if (sel.rangeCount && ed.contains(sel.anchorNode)) lastRange = sel.getRangeAt(0).cloneRange();
+    });
+
+    /** 把图片 / 文件存进笔记目录，在光标处插入：图片显示图片，其他显示为文件卡片 */
+    async function insertFiles(files) {
+      const s = session();
+      if (!s || !files.length) return;
+      const sel = getSelection();
+      let range = sel.rangeCount && ed.contains(sel.anchorNode) ? sel.getRangeAt(0).cloneRange() : null;
+      if (!range && lastRange && ed.contains(lastRange.startContainer)) range = lastRange;
+      let html = '';
       try {
         const key = await ensureKey(s);
-        let html = '';
         for (const f of files) {
-          const { ext, bytes } = await imageBytes(f);
-          const rel = await call('save_note_image', bytes, { headers: { 'x-note-key': key, 'x-ext': ext } });
-          html += `<img src="${noteSrc(rel)}" data-src="${rel}" alt="">`;
+          let img = null;
+          if (asImage(f)) img = await imageBytes(f).catch(() => null); // 解不开的图片（如 heic）按普通文件存
+          if (img) {
+            const rel = await call('save_note_image', img.bytes, { headers: { 'x-note-key': key, 'x-ext': img.ext } });
+            html += `<img src="${noteSrc(rel)}" data-src="${rel}" alt="">`;
+          } else {
+            const bytes = await fileBytes(f);
+            const headers = { 'x-note-key': key, 'x-name': encodeURIComponent(f.name || 'file') };
+            const rel = await call('save_note_file', bytes, { headers });
+            html += `${MD.fileChip(rel, f.name || rel.split('/')[1])}&nbsp;`;
+          }
         }
-        if (session() !== s) return;
-        ed.focus();
-        if (range) {
-          sel.removeAllRanges();
-          sel.addRange(range);
-        } else {
-          placeCaret(ed, true);
-        }
-        document.execCommand('insertHTML', false, html);
       } catch (e) {
         toast(tErr(e), true);
       }
+      if (!html || session() !== s) return;
+      ed.focus();
+      if (!range) {
+        placeCaret(ed, true);
+        range = sel.getRangeAt(0);
+      }
+      // 不用 insertHTML：Chromium 在行首、行尾、列表项里会把不可编辑的文件卡片挪出这一行甚至丢掉
+      const tpl = document.createElement('template');
+      tpl.innerHTML = html;
+      const last = tpl.content.lastChild;
+      // 落在代码块或另一个文件卡片里时，改为插在它后面
+      const host = range.startContainer.nodeType === 1 ? range.startContainer : range.startContainer.parentElement;
+      const outer = host?.closest('pre, .att');
+      if (outer && ed.contains(outer)) {
+        range.setStartAfter(outer);
+        range.collapse(true);
+      }
+      range.deleteContents();
+      range.insertNode(tpl.content);
+      const after = document.createRange();
+      after.setStartAfter(last);
+      after.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(after);
+      ed.dispatchEvent(new Event('input')); // 直接改了 DOM，没有 input 事件，手动通知保存
+    }
+
+    /** 弹出系统的选择文件对话框，选中的文件插在光标处 */
+    function pickFiles() {
+      if (!session()) return;
+      const input = document.createElement('input');
+      input.type = 'file';
+      input.multiple = true;
+      input.addEventListener('change', () => insertFiles([...input.files]));
+      input.click();
     }
 
     ed.addEventListener('input', () => {
@@ -511,8 +660,8 @@ const NoteEditor = (() => {
       const cd = e.clipboardData;
       if (!cd) return;
       e.preventDefault();
-      const files = imageFiles([...cd.items].filter((i) => i.kind === 'file').map((i) => i.getAsFile()));
-      if (files.length) return void insertImages(files);
+      const files = [...cd.items].filter((i) => i.kind === 'file').map((i) => i.getAsFile()).filter(Boolean);
+      if (files.length) return void insertFiles(files);
       const text = cd.getData('text/plain').replace(/\r\n?/g, '\n');
       // 代码块里：原样粘贴纯文本，保留缩进
       if (caretPre(ed)) return void document.execCommand('insertText', false, text);
@@ -532,17 +681,17 @@ const NoteEditor = (() => {
       if (e.dataTransfer.types.includes('Files')) e.preventDefault();
     });
     ed.addEventListener('drop', (e) => {
-      const files = imageFiles(e.dataTransfer.files);
+      const files = [...e.dataTransfer.files];
       if (!files.length) return;
       e.preventDefault();
       e.stopPropagation();
       const r = document.caretRangeFromPoint?.(e.clientX, e.clientY);
-      if (r) {
+      if (r && ed.contains(r.startContainer)) {
         const sel = getSelection();
         sel.removeAllRanges();
         sel.addRange(r);
       }
-      insertImages(files);
+      insertFiles(files);
     });
 
     ed.addEventListener('click', (e) => {
@@ -550,12 +699,24 @@ const NoteEditor = (() => {
         const imgs = [...ed.querySelectorAll('img')];
         return void Viewer.open(imgs, imgs.indexOf(e.target));
       }
+      const chip = e.target.closest?.('.att');
+      if (chip && ed.contains(chip)) {
+        // 光标放到卡片后面，免得卡片被选中、接着粘贴或输入时把它替换掉
+        const after = document.createRange();
+        after.setStartAfter(chip);
+        after.collapse(true);
+        getSelection().removeAllRanges();
+        getSelection().addRange(after);
+        return void openFile(chip, e.shiftKey, toast);
+      }
       const a = e.target.closest?.('a');
       if (!a) return;
       e.preventDefault();
       if (e.ctrlKey || e.metaKey) call('open_link', { url: a.getAttribute('href') }).catch((err) => toast(tErr(err), true));
     });
     ed.addEventListener('mouseover', (e) => {
+      const chip = e.target.closest?.('.att');
+      if (chip) chip.title = `${chip.textContent}\n${tr('fileTip')}`;
       const a = e.target.closest?.('a');
       if (a) a.title = a.getAttribute('href');
     });
@@ -567,6 +728,7 @@ const NoteEditor = (() => {
     });
 
     codeTools(ed, { toast, fold });
+    return { pickFiles };
   }
 
   return { attach, decorate, noteSrc, placeCaret, placeholderLine, insertStamp, dropEmptyStamp, copyText };

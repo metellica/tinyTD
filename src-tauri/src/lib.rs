@@ -7,7 +7,8 @@
 //! - 任务 ID：6 位十六进制短码，在待办与已完成中唯一，改文本、排序、完成、恢复都不变（给人和 agent 指代任务用）
 //! - 状态：有 `doing:` 为进行中；只有 `spent:` 为已暂停；都没有为普通待办
 //! - 时间格式：`YYYY-MM-DD` 或 `YYYY-MM-DDTHH:MM`（本地时间），行序即任务顺序
-//! - 笔记：`notes/<编号>.md`（Markdown），其中的图片存放在 `notes/<编号>/`
+//! - 笔记：`notes/<编号>.md`（Markdown），其中引用的图片和文件复制一份存放在 `notes/<编号>/`，
+//!   正文里写相对链接 `![](<编号>/<文件>)` / `[原文件名](<编号>/<文件>)`，链接所在位置即文件在笔记里的位置
 
 mod mcp;
 
@@ -34,6 +35,17 @@ const NOTES_DIR: &str = "notes";
 const NOTE_SCHEME: &str = "tdnote";
 const NOTE_IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp"];
 const NOTE_IMAGE_MAX: usize = 20 * 1024 * 1024;
+/// 笔记里引用的其他文件（md、日志、pdf 等）的大小上限
+const NOTE_FILE_MAX: usize = 50 * 1024 * 1024;
+/// 文本预览 / agent 读取文件时最多读这么多字节
+const NOTE_TEXT_MAX: usize = 1024 * 1024;
+/// 这些类型交给系统打开可能直接被执行，只在文件夹中定位
+const RISKY_EXTS: &[&str] = &[
+    "exe", "msi", "msp", "bat", "cmd", "com", "scr", "pif", "cpl", "dll", "sys", "ps1", "psm1", "vbs", "vbe", "js",
+    "jse", "wsf", "wsh", "hta", "lnk", "url", "reg", "inf", "scf", "msc", "jar", "gadget", "application", "appref-ms",
+    "sh", "bash", "zsh", "csh", "command", "tool", "app", "pkg", "dmg", "desktop", "appimage", "run", "deb", "rpm",
+    "py", "pyw", "pl", "rb", "php", "iso", "vhd", "vhdx",
+];
 
 /// 运行时状态：数据目录 + 文件读写锁（界面与 MCP 服务共用）+ 用户设置 + MCP 服务
 pub struct AppData {
@@ -588,7 +600,7 @@ fn note_of_line(line: &str, done: bool) -> Option<String> {
     }
 }
 
-/// 删掉笔记图片目录里正文不再引用的图片
+/// 删掉笔记文件目录里正文不再引用的文件（图片和其他文件）
 fn prune_note_images(dir: &Path, key: &str, content: &str) {
     let img_dir = notes_dir(dir).join(key);
     let Ok(entries) = fs::read_dir(&img_dir) else { return };
@@ -601,17 +613,127 @@ fn prune_note_images(dir: &Path, key: &str, content: &str) {
     let _ = fs::remove_dir(&img_dir); // 只在已空时成功
 }
 
-/// 图片文件名只允许 `[0-9a-z-]+.<扩展名>`，避免路径穿越
-fn valid_image_name(name: &str) -> bool {
-    match name.rsplit_once('.') {
-        Some((stem, ext)) => {
-            !stem.is_empty()
-                && stem.len() <= 40
-                && stem.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
-                && NOTE_IMAGE_EXTS.contains(&ext)
-        }
-        None => false,
+/// 笔记文件名只允许 `[0-9a-z-]+` 加可选的 `.[0-9a-z]+` 扩展名，避免路径穿越
+fn valid_file_name(name: &str) -> bool {
+    let part = |s: &str, max: usize, dash: bool| {
+        !s.is_empty()
+            && s.len() <= max
+            && s.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || (dash && c == b'-'))
+    };
+    match name.split_once('.') {
+        Some((stem, ext)) => part(stem, 40, true) && part(ext, 10, false),
+        None => part(name, 40, true),
     }
+}
+
+fn file_ext(name: &str) -> &str {
+    name.split_once('.').map_or("", |(_, e)| e)
+}
+
+fn is_image_name(name: &str) -> bool {
+    NOTE_IMAGE_EXTS.contains(&file_ext(name))
+}
+
+/// 原文件名 -> (安全的文件名主干, 小写扩展名)。主干只留 ASCII 字母数字，其余字符折成 `-`；
+/// 纯中文等取不出主干时返回空串，由调用方换成时间戳
+fn file_slug(orig: &str) -> (String, String) {
+    let base = orig.rsplit(['/', '\\']).next().unwrap_or_default().trim();
+    let (stem, ext) = match base.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() && (1..=10).contains(&e.len()) && e.bytes().all(|c| c.is_ascii_alphanumeric()) => {
+            (s, e.to_ascii_lowercase())
+        }
+        _ => (base, String::new()),
+    };
+    let mut slug = String::new();
+    for c in stem.chars() {
+        if c.is_ascii_alphanumeric() {
+            slug.push(c.to_ascii_lowercase());
+        } else if !slug.is_empty() && !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    slug.truncate(32);
+    let mut slug = slug.trim_matches('-').to_string();
+    // Windows 的保留设备名不能当文件名
+    let reserved = matches!(slug.as_str(), "con" | "prn" | "aux" | "nul")
+        || (slug.len() == 4 && (slug.starts_with("com") || slug.starts_with("lpt")) && slug.as_bytes()[3].is_ascii_digit());
+    if reserved {
+        slug.insert_str(0, "f-");
+    }
+    (slug, ext)
+}
+
+/// 在目录里挑一个不重名的文件名：`stem.ext`、`stem-2.ext`……
+fn unique_name(dir: &Path, stem: &str, ext: &str) -> String {
+    let join = |s: &str| if ext.is_empty() { s.to_string() } else { format!("{s}.{ext}") };
+    let mut name = join(stem);
+    let mut n = 2;
+    while dir.join(&name).exists() {
+        name = join(&format!("{stem}-{n}"));
+        n += 1;
+    }
+    name
+}
+
+/// 把文件复制进笔记目录，返回 `<编号>/<文件名>`；调用方须已持有数据锁
+fn save_note_file_at(dir: &Path, key: &str, orig: &str, bytes: &[u8]) -> R<String> {
+    check_note_key(key)?;
+    if bytes.is_empty() {
+        return Err("不能添加空文件或文件夹".into());
+    }
+    if bytes.len() > NOTE_FILE_MAX {
+        return Err("文件过大（上限 50 MB）".into());
+    }
+    if !note_referenced(dir, key) {
+        return Err("笔记所属的任务已被删除".into());
+    }
+    let (mut stem, ext) = file_slug(orig);
+    if stem.is_empty() {
+        stem = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+    }
+    let file_dir = notes_dir(dir).join(key);
+    fs::create_dir_all(&file_dir).map_err(|e| format!("写入失败：{e}"))?;
+    let name = unique_name(&file_dir, &stem, &ext);
+    fs::write(file_dir.join(&name), bytes).map_err(|e| format!("写入失败：{e}"))?;
+    Ok(format!("{key}/{name}"))
+}
+
+/// 笔记目录里的文件 -> [(文件名, 字节数)]，按文件名排序
+fn note_files(dir: &Path, key: &str) -> Vec<(String, u64)> {
+    let Ok(entries) = fs::read_dir(notes_dir(dir).join(key)) else { return Vec::new() };
+    let mut out: Vec<(String, u64)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let meta = e.metadata().ok().filter(|m| m.is_file())?;
+            valid_file_name(&name).then_some((name, meta.len()))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// 读笔记里的文本文件：超过上限只取开头（第二项为是否截断）；含 NUL 视为二进制
+fn read_text_file(path: &Path) -> R<(String, bool)> {
+    use std::io::Read;
+    let f = fs::File::open(path).map_err(|_| "文件不存在")?;
+    let mut buf = Vec::new();
+    f.take(NOTE_TEXT_MAX as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("读取失败：{e}"))?;
+    let truncated = buf.len() > NOTE_TEXT_MAX;
+    buf.truncate(NOTE_TEXT_MAX);
+    if buf.iter().take(8000).any(|&b| b == 0) {
+        return Err("不是文本文件".into());
+    }
+    let mut text = String::from_utf8_lossy(&buf).into_owned();
+    if truncated {
+        // 截断处可能切开了一个多字节字符
+        while text.ends_with('\u{FFFD}') {
+            text.pop();
+        }
+    }
+    Ok((text.trim_start_matches('\u{FEFF}').to_string(), truncated))
 }
 
 fn percent_decode(s: &str) -> String {
@@ -633,11 +755,16 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// `tdnote://localhost/<编号>/<文件>` -> 笔记图片的绝对路径
-fn note_image_path(dir: &Path, uri_path: &str) -> Option<PathBuf> {
-    let p = percent_decode(uri_path.trim_start_matches('/'));
+/// `<编号>/<文件名>`（可带前导 `/`、百分号编码）-> 笔记文件的绝对路径
+fn note_file_path(dir: &Path, rel: &str) -> Option<PathBuf> {
+    let p = percent_decode(rel.trim_start_matches('/'));
     let (key, name) = p.split_once('/')?;
-    (valid_note_key(key) && valid_image_name(name)).then(|| notes_dir(dir).join(key).join(name))
+    (valid_note_key(key) && valid_file_name(name)).then(|| notes_dir(dir).join(key).join(name))
+}
+
+/// `tdnote://localhost/<编号>/<文件>` -> 笔记图片的绝对路径（协议只提供图片）
+fn note_image_path(dir: &Path, uri_path: &str) -> Option<PathBuf> {
+    note_file_path(dir, uri_path).filter(|p| p.file_name().is_some_and(|n| is_image_name(&n.to_string_lossy())))
 }
 
 fn image_mime(name: &str) -> &'static str {
@@ -872,7 +999,7 @@ fn ensure_ids(dir: &Path) -> R<()> {
     Ok(())
 }
 
-/// 保存笔记正文；内容为空则删除文件。`prune` 时顺带清理不再引用的图片。
+/// 保存笔记正文；内容为空则删除文件。`prune` 时顺带清理不再引用的图片和文件。
 /// 返回「有没有笔记」是否因此改变
 fn write_note_at(dir: &Path, key: &str, content: &str, prune: bool) -> R<bool> {
     check_note_key(key)?;
@@ -1060,7 +1187,7 @@ fn read_note(state: State<AppData>, key: String) -> R<String> {
     read_note_at(&state.dir, &key)
 }
 
-/// 保存笔记正文；内容为空则删除文件。`prune` 时顺带清理不再引用的图片（关闭笔记时）。
+/// 保存笔记正文；内容为空则删除文件。`prune` 时顺带清理不再引用的图片和文件（关闭笔记时）。
 /// 独立笔记窗口保存后若「有没有笔记」变了，通知主窗口刷新列表上的标记
 #[tauri::command]
 fn write_note(
@@ -1111,14 +1238,45 @@ fn save_note_image(state: State<AppData>, request: tauri::ipc::Request) -> R<Str
     let img_dir = notes_dir(&state.dir).join(&key);
     fs::create_dir_all(&img_dir).map_err(|e| format!("写入失败：{e}"))?;
     let stem = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
-    let mut name = format!("{stem}.{ext}");
-    let mut n = 2;
-    while img_dir.join(&name).exists() {
-        name = format!("{stem}-{n}.{ext}");
-        n += 1;
-    }
+    let name = unique_name(&img_dir, &stem, &ext);
     fs::write(img_dir.join(&name), bytes).map_err(|e| format!("写入失败：{e}"))?;
     Ok(format!("{key}/{name}"))
+}
+
+/// 保存粘贴/拖入/选择的文件（复制一份到笔记目录）。请求体为文件原始字节，
+/// 请求头 `x-note-key` 为笔记编号、`x-name` 为百分号编码的原文件名；返回 `<编号>/<文件名>`
+#[tauri::command]
+fn save_note_file(state: State<AppData>, request: tauri::ipc::Request) -> R<String> {
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+        return Err("参数无效".into());
+    };
+    let header = |k: &str| {
+        request
+            .headers()
+            .get(k)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string()
+    };
+    let key = header("x-note-key").to_ascii_lowercase();
+    let name = percent_decode(&header("x-name"));
+    let _g = guard(&state)?;
+    save_note_file_at(&state.dir, &key, &name, bytes)
+}
+
+#[derive(Serialize)]
+struct NoteText {
+    text: String,
+    truncated: bool,
+}
+
+/// 读笔记里的文本文件用于应用内预览（`<编号>/<文件名>`，超过 1 MB 只取开头）
+#[tauri::command]
+fn read_note_text(state: State<AppData>, rel: String) -> R<NoteText> {
+    let path = note_file_path(&state.dir, &rel).ok_or("参数无效")?;
+    let _g = guard(&state)?;
+    let (text, truncated) = read_text_file(&path)?;
+    Ok(NoteText { text, truncated })
 }
 
 #[tauri::command]
@@ -1224,11 +1382,61 @@ async fn open_link(url: String) -> R<()> {
     spawn_opener(&url)
 }
 
-/// 用系统默认看图程序打开笔记图片（`<编号>/<文件名>`）
+/// 用系统默认程序打开笔记里的文件（`<编号>/<文件名>`）。可能被直接执行的类型和无扩展名的文件
+/// 不打开，改为在文件夹中定位；返回是否真的打开了
 #[tauri::command]
-async fn open_note_image(state: State<'_, AppData>, rel: String) -> R<()> {
-    let path = note_image_path(&state.dir, &rel).ok_or("参数无效")?;
-    spawn_opener(&path.to_string_lossy())
+async fn open_note_file(state: State<'_, AppData>, rel: String) -> R<bool> {
+    let path = note_file_path(&state.dir, &rel).ok_or("参数无效")?;
+    if !path.is_file() {
+        return Err("文件不存在".into());
+    }
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let ext = file_ext(&name);
+    if ext.is_empty() || RISKY_EXTS.contains(&ext) {
+        reveal_path(&path)?;
+        return Ok(false);
+    }
+    spawn_opener(&path.to_string_lossy())?;
+    Ok(true)
+}
+
+/// 在系统文件管理器里定位笔记里的文件
+#[tauri::command]
+async fn reveal_note_file(state: State<'_, AppData>, rel: String) -> R<()> {
+    let path = note_file_path(&state.dir, &rel).ok_or("参数无效")?;
+    if !path.is_file() {
+        return Err("文件不存在".into());
+    }
+    reveal_path(&path)
+}
+
+#[cfg(windows)]
+fn reveal_path(path: &Path) -> R<()> {
+    use std::os::windows::process::CommandExt;
+    // explorer 自己解析 /select, 后面的路径，交给 Rust 加引号会把整个参数当成路径
+    std::process::Command::new("explorer")
+        .raw_arg(format!("/select,\"{}\"", path.display()))
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("打开失败：{e}"))
+}
+
+#[cfg(target_os = "macos")]
+fn reveal_path(path: &Path) -> R<()> {
+    let out = std::process::Command::new("/usr/bin/open")
+        .arg("-R")
+        .arg(path)
+        .output()
+        .map_err(|e| format!("打开失败：{e}"))?;
+    if !out.status.success() {
+        return Err(format!("打开失败：{}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn reveal_path(path: &Path) -> R<()> {
+    spawn_opener(&path.parent().unwrap_or(path).to_string_lossy())
 }
 
 /// 在独立窗口打开笔记（每篇笔记一个窗口，已打开则切过去）。
@@ -1571,6 +1779,8 @@ pub fn run() {
             read_note,
             write_note,
             save_note_image,
+            save_note_file,
+            read_note_text,
             get_settings,
             set_settings,
             data_dir,
@@ -1579,7 +1789,8 @@ pub fn run() {
             reset_mcp_key,
             open_data_dir,
             open_link,
-            open_note_image,
+            open_note_file,
+            reveal_note_file,
             open_note_window,
             focus_note_window
         ])
@@ -1825,6 +2036,58 @@ mod tests {
             assert!(note_image_path(dir, bad).is_none(), "{bad}");
         }
         assert_eq!(percent_decode("a%2Fb%zz%2"), "a/b%zz%2");
+    }
+
+    #[test]
+    fn note_file_names_are_safe() {
+        assert_eq!(file_slug("退款 API 说明 v2.MD"), ("api-v2".into(), "md".into()));
+        assert_eq!(file_slug("C:\\work\\..\\crash.log"), ("crash".into(), "log".into()));
+        assert_eq!(file_slug("设计稿.pdf"), (String::new(), "pdf".into()));
+        assert_eq!(file_slug("Makefile"), ("makefile".into(), String::new()));
+        assert_eq!(file_slug(".bashrc"), ("bashrc".into(), String::new()));
+        assert_eq!(file_slug("con.txt").0, "f-con", "Windows 保留名");
+        assert_eq!(file_slug("x.tar.gz"), ("x-tar".into(), "gz".into()));
+        for ok in ["api-v2.md", "makefile", "20261127-184012.png"] {
+            assert!(valid_file_name(ok), "{ok}");
+        }
+        for bad in ["", ".md", "a.", "a.b.c", "A.md", "a/b.md", "..", "a.abcdefghijk"] {
+            assert!(!valid_file_name(bad), "{bad}");
+        }
+        let dir = Path::new("data");
+        assert!(note_file_path(dir, "mi2x8k0a/api-v2.md").is_some());
+        assert!(note_file_path(dir, "mi2x8k0a/..%2Ftodo.txt").is_none());
+        assert!(note_image_path(dir, "/mi2x8k0a/api-v2.md").is_none(), "协议只提供图片");
+    }
+
+    #[test]
+    fn note_files_saved_and_read() {
+        let dir = std::env::temp_dir().join(format!("tinytd-files-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(TODO_FILE), "2026-11-25T10:00 写周报 note:abcd\n").unwrap();
+        let a = save_note_file_at(&dir, "abcd", "设计 Spec.md", "# 标题\n".as_bytes()).unwrap();
+        let b = save_note_file_at(&dir, "abcd", "spec.md", b"x").unwrap();
+        assert_eq!((a.as_str(), b.as_str()), ("abcd/spec.md", "abcd/spec-2.md"), "重名顺延");
+        let c = save_note_file_at(&dir, "abcd", "说明.txt", b"y").unwrap();
+        assert!(c.starts_with("abcd/") && c.ends_with(".txt") && valid_file_name(&c[5..]), "{c}");
+        assert!(save_note_file_at(&dir, "abcd", "x.md", b"").is_err(), "空文件 / 文件夹");
+        assert!(save_note_file_at(&dir, "zzzz", "x.md", b"x").is_err(), "没有任务的笔记");
+        assert_eq!(note_files(&dir, "abcd").len(), 3);
+
+        let path = note_file_path(&dir, &a).unwrap();
+        assert_eq!(read_text_file(&path).unwrap(), ("# 标题\n".to_string(), false));
+        fs::write(&path, b"\x89PNG\0\0").unwrap();
+        assert!(read_text_file(&path).is_err(), "二进制");
+        let mut big = "中".repeat(NOTE_TEXT_MAX / 3 + 1).into_bytes();
+        big.extend_from_slice(b"tail");
+        fs::write(&path, &big).unwrap();
+        let (text, cut) = read_text_file(&path).unwrap();
+        assert!(cut && text.len() <= NOTE_TEXT_MAX && !text.ends_with('\u{FFFD}'));
+
+        // 正文不再引用的文件在清理时删掉
+        prune_note_images(&dir, "abcd", &format!("见 [设计 Spec.md]({a})"));
+        assert_eq!(note_files(&dir, "abcd"), vec![("spec.md".to_string(), big.len() as u64)]);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1,13 +1,15 @@
 // 任务笔记：受限 Markdown 子集 ⇄ 编辑器 HTML（无第三方依赖）
 //
 // 支持：# / ## / ### 标题、- 无序列表、1. 有序列表、``` 代码块（可带语言）、
-//       **粗体**、*斜体*、~~删除线~~、`代码`、[文字](链接)、![](图片)、裸链接
+//       **粗体**、*斜体*、~~删除线~~、`代码`、[文字](链接)、![](图片)、裸链接、
+//       [原文件名](<编号>/<文件>) 笔记里的文件（显示为行内的文件卡片）
 // 编辑器里每一行对应文件里的一行；其他格式（颜色、字号、表格样式等）一律丢弃。
 const MD = (() => {
   const ESC_HTML = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' };
   const esc = (s) => s.replace(/[&<>"]/g, (c) => ESC_HTML[c]);
-  // 笔记自己的图片：<编号>/<文件名>，与后端校验一致
-  const NOTE_IMG = /^[0-9a-z]{4,16}\/[0-9a-z-]+\.(png|jpe?g|gif|webp)$/;
+  // 笔记自己的图片 / 文件：<编号>/<文件名>，与后端校验一致
+  const NOTE_IMG = /^[0-9a-z]{4,16}\/[0-9a-z-]{1,40}\.(png|jpe?g|gif|webp)$/;
+  const NOTE_FILE = /^[0-9a-z]{4,16}\/[0-9a-z-]{1,40}(\.[0-9a-z]{1,10})?$/;
   const SAFE_URL = /^(https?:\/\/|mailto:)/i;
   const PUNCT = /[!-/:-@[-`{-~]/;
   const BARE_URL = /^https?:\/\/[^\s<>"'`]*[^\s<>"'`.,;:!?)\]}，。；：！？、）】」』]/;
@@ -21,6 +23,12 @@ const MD = (() => {
       if (s.startsWith(token, i)) return i;
     }
     return -1;
+  }
+
+  /** 笔记里的文件：行内的一整块（不可在里面编辑，退格整块删除），data-src 为 <编号>/<文件名> */
+  function fileChip(rel, name) {
+    const ext = /\.([0-9a-z]+)$/.exec(rel)?.[1] || '';
+    return `<span class="att" contenteditable="false" data-src="${esc(rel)}" data-ext="${esc(ext)}">${esc(name)}</span>`;
   }
 
   function inline(s, imgSrc) {
@@ -56,6 +64,7 @@ const MD = (() => {
         if (m) {
           const [all, bang, label, url] = m;
           if (bang && NOTE_IMG.test(url)) out += `<img src="${esc(imgSrc(url))}" data-src="${esc(url)}" alt="">`;
+          else if (NOTE_FILE.test(url)) out += fileChip(url, label.replace(/\\(.)/g, '$1') || url.split('/')[1]);
           else if (SAFE_URL.test(url)) out += `<a href="${esc(url)}">${inline(label, imgSrc) || esc(url)}</a>`;
           else out += inline(label, imgSrc);
           i += all.length;
@@ -180,6 +189,12 @@ const MD = (() => {
         const remote = (n.getAttribute('src') || '').trim();
         return SAFE_URL.test(remote) && !/[\s()]/.test(remote) ? `![](${remote})` : '';
       }
+      case 'SPAN': {
+        const src = n.dataset?.src || '';
+        if (!n.classList.contains('att') || !NOTE_FILE.test(src)) return kids();
+        const name = n.textContent.replace(/[\u0000-\u001f\u007f]/g, '').trim() || src.split('/')[1];
+        return `[${escText(name)}](${src})`;
+      }
       default:
         return kids();
     }
@@ -247,5 +262,5 @@ const MD = (() => {
     return lines.join('\n');
   }
 
-  return { toHtml, fromHtml, NOTE_IMG };
+  return { toHtml, fromHtml, fileChip, NOTE_IMG, NOTE_FILE };
 })();

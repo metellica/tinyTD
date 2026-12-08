@@ -65,6 +65,7 @@ const els = {
   note: $('note'),
   noteClose: $('btn-note-close'),
   notePop: $('btn-note-pop'),
+  noteAttach: $('btn-note-attach'),
   noteTitle: $('note-title'),
   noteMeta: $('note-meta'),
   noteEditor: $('note-editor'),
@@ -80,6 +81,7 @@ const ICONS = {
   notes: '<path d="M6 7h12M6 12h12M6 17h7"/>',
   expand: '<path d="M14 4h6v6M10 20H4v-6M20 4l-6.5 6.5M4 20l6.5-6.5"/>',
   collapse: '<path d="M6 15l6-6 6 6"/>',
+  clip: '<path d="M20 11.5l-7.8 7.8a5 5 0 0 1-7.1-7.1l8.5-8.5a3.3 3.3 0 0 1 4.7 4.7l-8.5 8.5a1.7 1.7 0 0 1-2.4-2.4l7.8-7.8"/>',
   popout: '<path d="M14 4h6v6"/><path d="M20 4l-8 8"/><path d="M18 14v4.5a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 4 18.5v-11A1.5 1.5 0 0 1 5.5 6H10"/>',
   inbox: '<path d="M3 13h5l1.5 3h5L16 13h5"/><path d="M5.5 5h13L21 13v5a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 18v-5z"/>',
   sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.3 5.3l1.4 1.4M17.3 17.3l1.4 1.4M5.3 18.7l1.4-1.4M17.3 6.7l1.4-1.4"/>',
@@ -450,6 +452,10 @@ function cardParts(row, body) {
   body.appendChild(host);
   const full = actionBtn(tr('fullscreen'), 'expand');
   full.addEventListener('click', () => setCardFull(true));
+  const att = actionBtn(tr('attachFile'), 'clip');
+  att.addEventListener('mousedown', (e) => e.preventDefault()); // 不抢走笔记里的光标
+  att.addEventListener('click', () => pickNoteFiles());
+  row.appendChild(att);
   row.appendChild(full);
   const pop = actionBtn(tr('popout'), 'popout');
   pop.addEventListener('click', popOutCard);
@@ -706,6 +712,7 @@ const NOTE_WIN_KEY = 'tinytd.noteWin'; // 独立笔记窗口上次的尺寸
 
 let card = null; // 当前展开的卡片
 let cardOpening = false;
+let pickNoteFiles = () => {}; // 「添加文件」：编辑器挂好后才有
 let noteQueue = Promise.resolve(); // 笔记保存、改名等按顺序执行
 let noteCloseTimer = 0;
 const noteFullHost = els.noteEditor.parentElement;
@@ -875,7 +882,7 @@ function scheduleNoteSave(c) {
   c.timer = setTimeout(() => saveNote(c, false), 800);
 }
 
-/** 保存笔记；第一次有内容时才申请笔记编号。prune：清理正文不再引用的图片 */
+/** 保存笔记；第一次有内容时才申请笔记编号。prune：清理正文不再引用的图片和文件 */
 function saveNote(c, prune) {
   clearTimeout(c.timer);
   if (!c.dirty && !(prune && c.touched && c.key)) return noteQueue;
@@ -995,7 +1002,7 @@ function reconcileCard() {
   card.key = card.key || t.note || null;
 }
 
-/** 确保卡片有笔记编号（第一次插图 / 弹出窗口时申请） */
+/** 确保卡片有笔记编号（第一次插入图片、文件 / 弹出窗口时申请） */
 async function ensureCardKey(c) {
   if (!c.key) {
     await noteQueue;
@@ -1055,7 +1062,7 @@ async function reloadCardNote(c) {
 }
 
 (() => {
-  NoteEditor.attach(els.noteEditor, {
+  const noteEd = NoteEditor.attach(els.noteEditor, {
     session: () => card,
     ensureKey: ensureCardKey,
     changed: () => {
@@ -1065,6 +1072,9 @@ async function reloadCardNote(c) {
     toast,
     fold: true,
   });
+  pickNoteFiles = noteEd.pickFiles;
+  els.noteAttach.addEventListener('mousedown', (e) => e.preventDefault());
+  els.noteAttach.addEventListener('click', pickNoteFiles);
   els.noteClose.addEventListener('click', () => setCardFull(false));
   els.notePop.addEventListener('click', popOutCard);
   // 点卡片以外的地方收起（捕获阶段先收起，再让这次点击照常生效）；

@@ -47,7 +47,8 @@ Grab the installer for your platform from the [Releases](https://github.com/mete
 | Projects | Optional: put `+project` anywhere in the text (e.g. `Book hotel +JapanTrip`). Once any task has one, a filter bar (All / +Work / +JapanTrip …) appears under the input box; the selected filter is remembered. While filtering, new tasks without a `+project` are added to the current one. Click a task's `+project` to filter by it. `+1`, `+5%`, `C++` and the like are not projects |
 | Start / pause | Click the circle at the start of the row: ○ to do → ◉ in progress (highlighted, pinned to the top, live timer) → ⏸ paused (time accumulates) → click again to resume |
 | Complete | `Shift` + click the circle; the task moves to "Done" with the actual time spent. Hold `Shift` while hovering the circle to preview ✓ |
-| Edit / notes | Click a task (anywhere except the circle and row buttons) to expand it in place into a card: edit the title directly (`Enter` jumps to the notes, the modified time is recorded) and write notes below it: rich text, paste or drop screenshots, auto-saved. `⤢` switches to full screen. Click `⌃`, click outside or press `Esc` to collapse. Only one card is open at a time; tasks with notes show a faint `≡` mark |
+| Edit / notes | Click a task (anywhere except the circle and row buttons) to expand it in place into a card: edit the title directly (`Enter` jumps to the notes, the modified time is recorded) and write notes below it: rich text, paste or drop screenshots and files, auto-saved. `⤢` switches to full screen. Click `⌃`, click outside or press `Esc` to collapse. Only one card is open at a time; tasks with notes show a faint `≡` mark |
+| Files in notes | Drop md, log, pdf or any other file into a note, paste a copied file, or click 📎 (on the card, the full-screen page and the note window) to pick one: a **copy** is stored in the data directory (later changes to or deletion of the original don't matter) and shows up at the cursor as an inline file card, right next to the text around it. Click a card to open it: text, Markdown and code are previewed in-app, other files open with the system app; `Shift`+click shows it in its folder; executables and scripts are only shown in their folder, never opened. Backspace removes a card as a whole; files no longer referenced are cleaned up when the note is closed. Up to 50 MB per file |
 | Long notes / code / screenshots | Click `⧉` on the card or full-screen page to open the note in its own window: resize it freely, put it next to your IDE; the size is remembered. One window per note; clicking the task again switches to it, and pause dividers go there too. Type ` ``` ` (optionally with a language, e.g. ` ```js `) at the start of a line, then space or `Enter`, for a code block: no wrapping, `Enter` keeps indentation, `Tab` indents, `Ctrl+Enter` leaves it; multi-line code pasted from VS Code and similar editors becomes a code block automatically. Hover a code block to "Copy"; in the small window code longer than 10 lines is folded, click to expand. Click an image to view it in-app: wheel to zoom, drag to pan, `←` / `→` to switch, double-click toggles fit / actual size, `Esc` closes |
 | Pause / resume notes | Pausing expands the card with a `⏸ time` divider so you can jot down where you stopped (just click elsewhere to skip, nothing is kept); resuming a task with notes expands them so you can pick up the context (can be turned off in Settings) |
 | Delete | Click `✕` at the end of the row, then click again to confirm |
@@ -56,12 +57,12 @@ Grab the installer for your platform from the [Releases](https://github.com/mete
 | Clear done | "Clear" at the top right (asks for confirmation); while filtering by a project, only that project's completed tasks are cleared |
 | Show / hide | Global hotkey (default `Ctrl+K`, configurable in Settings) or a click on the tray icon; launching the app again just brings up the running window (single instance) |
 | Settings | ⚙ at the top right: global hotkey, close-button behavior (minimize to taskbar / hide to tray / quit; default is minimize), expand notes on pause / resume, light / dark / follow system, 中文 / English, font and font size, MCP server |
-| AI agents | Optional: turn on the MCP server in Settings (off by default) and agents such as Claude Code, Codex or Copilot can create, read, update and delete tasks and notes; the window refreshes live. See [MCP: let AI agents manage tasks](#mcp-let-ai-agents-manage-tasks) |
+| AI agents | Optional: turn on the MCP server in Settings (off by default) and agents such as Claude Code, Codex or Copilot can create, read, update and delete tasks and notes, and upload or read files in notes; the window refreshes live. See [MCP: let AI agents manage tasks](#mcp-let-ai-agents-manage-tasks) |
 | Quit | Depends on the close-button setting; right-click the tray icon → "Quit" always works |
 
 - 🕒 **Timestamps**: every task records its created time and last-modified time, plus a completed time when done, shown in small text under the task.
 - 🌗 **Light / dark**: follows the system theme by default, or pick one in Settings.
-- 📄 **Plain-text storage**: your data is two todo.txt-style text files. Edit them in Notepad, keep history in git, or search them with grep; backing up or moving is just copying the folder.
+- 📄 **Plain-text storage**: your data is two todo.txt-style text files; notes are plain Markdown, with their images and files in a folder next to them. Edit them in Notepad, keep history in git, or search them with grep; backing up or moving is just copying the folder.
 
 ## Data format
 
@@ -77,7 +78,7 @@ It contains:
 - `done.txt`: completed tasks (appended in completion order)
 - `settings.json`: UI settings (maintained by the settings panel)
 - `mcp.json`: MCP server settings including the API key (only after the MCP server has been turned on)
-- `notes/<id>.md`: task notes in Markdown (the line carries `note:<id>`); images live in `notes/<id>/`. Deleting a task or clearing Done removes its notes too
+- `notes/<id>.md`: task notes in Markdown (the line carries `note:<id>`); copies of the images and files in a note live in `notes/<id>/`. Deleting a task or clearing Done removes its notes too
 
 > For a portable setup, or to keep the data somewhere else (a cloud drive folder, a git repo), set the `TINYTD_DATA_DIR` environment variable to point the data directory at any folder, for example:
 > `$env:TINYTD_DATA_DIR = 'D:\sync\tinytd'`
@@ -99,6 +100,7 @@ x 2026-11-25T20:15 2026-11-25T16:09 Write weekly report id:a8c5e9 spent:75 mod:2
 notes/mi2x8k0a.md:
 ### ⏸ 2026-11-27 18:40
 Waiting on Zhang for the /refund API doc, branch **feat/pay-cb**
+Spec so far: [Refund API v2.md](mi2x8k0a/refund-api-v2.md)
 ![](mi2x8k0a/20261127-184012.png)
 ```
 
@@ -107,7 +109,7 @@ Waiting on Zhang for the /refund API doc, branch **feat/pay-cb**
 - `mod:` marks the last-modified time (only present after the text was actually changed)
 - `doing:` means in progress and records when the current session started; `spent:` is the minutes accumulated before it. `doing:` present = in progress; only `spent:` = paused
 - On completion the running session is added to `spent:`, so the time shown in Done excludes paused time; restoring a task clears both
-- `note:` links the task to its notes file; the note supports a Markdown subset (`#` headings, `-` / `1.` lists, bold, italic, strikethrough, code, links, images), other formatting is dropped
+- `note:` links the task to its notes file; the note supports a Markdown subset (`#` headings, `-` / `1.` lists, bold, italic, strikethrough, code, links, images), other formatting is dropped. Files in a note are plain relative links `[original name](<id>/<file>)`, and where the link sits is where the file card appears. On disk the file name keeps only letters and digits (e.g. `Refund API v2.md` is stored as `refund-api-v2.md`); the original name is kept in the link text, and the links also work in VS Code and similar editors
 - Completed lines start with `x <completed time>`, following the todo.txt convention
 - `+project` is the todo.txt project marker: a whitespace-separated word starting with `+` followed by a letter (CJK included). It stays in the text; the list shows it in small text under the title
 - One gotcha: avoid ending a task's text with something shaped exactly like `mod:<timestamp>`, `doing:<timestamp>`, `spent:<number>`, `note:<id>` or `id:<id>`, since it would be parsed as a marker
@@ -120,7 +122,7 @@ tinyTD is designed for use on one computer and has no built-in sync. Putting the
 - While running, the app **does not pick up external changes** (synced from the cloud drive, or made in Notepad); restart it to see them. Acting on a stale list may change the wrong task.
 - If two computers change the files at the same time, the cloud drive may create conflict copies or simply overwrite; tinyTD will not merge them for you.
 - With a cloud drive, set the data folder to "Always keep on this device". If the files are on-demand placeholders or locked by the sync client, reads may fail and, in the worst case, data can be lost.
-- With git, todo.txt has one task per line, so line-based merges work well and you keep history; images in `notes/` will make the repo grow over time.
+- With git, todo.txt has one task per line, so line-based merges work well and you keep history; images and files in `notes/` will make the repo grow over time.
 
 ## MCP: let AI agents manage tasks
 
@@ -129,8 +131,9 @@ tinyTD has an optional built-in [MCP](https://modelcontextprotocol.io) server, s
 - **URL**: `http://<listen address>:<port>/mcp`, by default `http://127.0.0.1:7711/mcp` (Streamable HTTP, POST only, no SSE stream)
 - **Auth**: an API key, generated the first time you turn the server on. Clients send `Authorization: Bearer <key>` (or `X-API-Key: <key>`). You can copy or regenerate it in Settings; regenerating revokes the old key immediately
 - **IP allowlist**: one IP or range (e.g. `192.168.1.0/24`) per line; requests from any other address are rejected with 403. By default only this computer (`127.0.0.1`, `::1`) is allowed. The check uses the TCP peer address and ignores `X-Forwarded-For`
-- **Tools**: `list_tasks`, `add_task`, `update_task`, `set_task_status` (start / pause), `complete_task`, `restore_task`, `delete_task`, `move_task`, `read_note`, `write_note`. Tasks are referred to by their stable short `id` (e.g. `3f9a1c`); forms like `tinytd:3f9a1c`, `#3f9a1c` and `tinytd://task/3f9a1c` are accepted as is
-- The window refreshes as soon as an agent changes something (it waits while you are dragging or confirming a delete). If an agent rewrites the note you have open, the new content is loaded unless you have unsaved edits; in that case your edits are kept and will overwrite the agent's change
+- **Tools**: `list_tasks`, `add_task`, `update_task`, `set_task_status` (start / pause), `complete_task`, `restore_task`, `delete_task`, `move_task`, `read_note` (includes the note's file list), `write_note`, `attach_file` (upload a file to a note as text or base64, max 20 MB; by default a link is appended to the note), `read_note_file` (read a file in a note: text comes back as text, images as images). Tasks are referred to by their stable short `id` (e.g. `3f9a1c`); forms like `tinytd:3f9a1c`, `#3f9a1c` and `tinytd://task/3f9a1c` are accepted as is
+- The window refreshes as soon as an agent changes something (it waits while you are dragging or confirming a delete). If an agent rewrites the note you have open, the new content is loaded unless you have unsaved edits; in that case your edits are kept and will overwrite the agent's change (including a file link an agent appended with `attach_file`; that file is then cleaned up when the note is closed, so ask the agent to upload it again if needed)
+- Files in a note are kept by their links in the text: when an agent rewrites a note with `write_note` it must keep the `![](<id>/<file>)` and `[name](<id>/<file>)` links as they are, or those files are cleaned up (the server's instructions to agents say so)
 - The server only runs while tinyTD is running. Its settings, including the API key, live in `mcp.json` in the data directory; **exclude it if the data directory is in git or a cloud drive**
 
 Client config example (while the server is running, click `{}` in Settings to copy it):
@@ -186,7 +189,7 @@ tinyTD/
 │  ├─ style.css
 │  ├─ i18n.js              Chinese / English UI strings
 │  ├─ md.js                Markdown subset ⇄ note editor HTML
-│  ├─ editor.js            Note editor shared by both windows (paste, images, code blocks, image viewer)
+│  ├─ editor.js            Note editor shared by both windows (paste, images, files, code blocks, image viewer, file preview)
 │  ├─ note.js
 │  └─ app.js
 ├─ src-tauri/

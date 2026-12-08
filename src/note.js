@@ -36,7 +36,7 @@ function applyLook(s) {
 }
 darkQuery.addEventListener('change', () => look && applyLook(look));
 
-/** 保存笔记；prune：顺带清理正文不再引用的图片（关窗时） */
+/** 保存笔记；prune：顺带清理正文不再引用的图片和文件（关窗时） */
 function save(prune) {
   clearTimeout(saveTimer);
   if (gone || (!sess.dirty && !(prune && sess.touched))) return queue;
@@ -55,7 +55,7 @@ function save(prune) {
   return queue;
 }
 
-NoteEditor.attach(ed, {
+const noteEd = NoteEditor.attach(ed, {
   session: () => (gone ? null : sess),
   ensureKey: async () => sess.key,
   changed: () => {
@@ -65,6 +65,8 @@ NoteEditor.attach(ed, {
   },
   toast,
 });
+$('btn-attach').addEventListener('mousedown', (e) => e.preventDefault()); // 不抢走笔记里的光标
+$('btn-attach').addEventListener('click', noteEd.pickFiles);
 
 // 点正文下方空白处：光标放到末尾
 $('note-scroll').addEventListener('mousedown', (e) => {

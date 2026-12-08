@@ -20,7 +20,12 @@ use super::*;
 
 pub const MCP_FILE: &str = "mcp.json";
 pub const DEFAULT_PORT: u16 = 7711;
-const MAX_BODY: u64 = 4 * 1024 * 1024;
+/// 请求体上限：attach_file 用 base64 上传文件（上限 MCP_FILE_MAX），要留出编码膨胀的余量
+const MAX_BODY: u64 = 32 * 1024 * 1024;
+/// agent 上传文件的大小上限（解码后）
+const MCP_FILE_MAX: usize = 20 * 1024 * 1024;
+/// read_note_file 直接返回给 agent 的图片大小上限
+const MCP_IMAGE_MAX: u64 = 5 * 1024 * 1024;
 /// 支持的协议版本，第一个为首选
 const PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
@@ -30,7 +35,10 @@ The id is stable: it does not change when the task is edited, reordered, complet
 The user copies ids from the app as `tinytd:a3f9c2` (sometimes followed by the task title); when you see that, \
 it refers to a task here, and you can pass it to the tools as is. A word like `+Work` in the text is a project tag. \
 Status is `todo`, `doing` (timer running) or `paused`; completed tasks are in the done list. \
-Notes are Markdown. Keep task text short, one line.";
+Notes are Markdown. Keep task text short, one line. \
+Files and images are stored with a note and linked where they belong in the text: `[original name](<key>/<file>)` \
+or `![](<key>/<file>)`. Keep those links when you rewrite a note with write_note, otherwise the files are deleted. \
+Use attach_file to add a file (text or base64) and read_note_file to read one listed in read_note's `files`.";
 
 // ---------- 配置 ----------
 
@@ -447,12 +455,18 @@ fn call_tool(ctx: &Ctx, params: &Value) -> Result<Value, (i64, String)> {
         run_tool(&ctx.dir, name, args)
     };
     Ok(match out {
-        Ok((value, fx)) => {
+        Ok((mut value, fx)) => {
             if fx != Effects::default() {
                 (ctx.notify)(&fx);
             }
+            // read_note_file 读到的图片作为 image 内容块返回，不放进结构化结果
+            let image = value.as_object_mut().and_then(|o| o.remove("image"));
+            let mut content = vec![json!({ "type": "text", "text": serde_json::to_string_pretty(&value).unwrap_or_default() })];
+            if let Some(img) = image {
+                content.push(json!({ "type": "image", "data": img["data"], "mimeType": img["mimeType"] }));
+            }
             json!({
-                "content": [{ "type": "text", "text": serde_json::to_string_pretty(&value).unwrap_or_default() }],
+                "content": content,
                 "structuredContent": value,
                 "isError": false,
             })
@@ -474,6 +488,8 @@ const TOOL_NAMES: &[&str] = &[
     "move_task",
     "read_note",
     "write_note",
+    "attach_file",
+    "read_note_file",
 ];
 
 fn tool_defs() -> Value {
@@ -551,16 +567,39 @@ fn tool_defs() -> Value {
         {
             "name": "read_note",
             "title": "Read note",
-            "description": "Read the Markdown note of a to-do or completed task (empty if none).",
+            "description": "Read the Markdown note of a to-do or completed task (empty if none), plus the files stored with it (`files`: file paths and sizes in bytes, as linked in the note).",
             "inputSchema": obj(json!({ "id": id }), &["id"]),
             "annotations": write(true, false)
         },
         {
             "name": "write_note",
             "title": "Write note",
-            "description": "Replace the whole Markdown note of a task (read it first to keep existing content). Supports headings, lists, bold, italic, strikethrough, code and links. Empty content deletes the note.",
+            "description": "Replace the whole Markdown note of a task (read it first to keep existing content). Supports headings, lists, bold, italic, strikethrough, code, links, images `![](<key>/<file>)` and file links `[name](<key>/<file>)`; keep the existing file and image links where they are, files no longer linked are deleted. Empty content deletes the note.",
             "inputSchema": obj(json!({ "id": id, "content": { "type": "string" } }), &["id", "content"]),
             "annotations": write(false, true)
+        },
+        {
+            "name": "attach_file",
+            "title": "Attach file to note",
+            "description": "Store a copy of a file (a Markdown doc, log, screenshot, PDF ...) with the task's note, max 20 MB. Pass `text` for text files or `base64` for binary ones. By default a link to it is appended to the end of the note; set append=false and put the returned `markdown` where it belongs with write_note instead.",
+            "inputSchema": obj(json!({
+                "id": id,
+                "name": { "type": "string", "description": "Original file name with extension, e.g. design.md or crash.png; shown in the note" },
+                "text": { "type": "string", "description": "File content as UTF-8 text" },
+                "base64": { "type": "string", "description": "File content, base64-encoded" },
+                "append": { "type": "boolean", "description": "Append the link to the end of the note (default true)" }
+            }), &["id", "name"]),
+            "annotations": write(false, false)
+        },
+        {
+            "name": "read_note_file",
+            "title": "Read note file",
+            "description": "Read a file stored with a task's note: text files are returned as text (first 1 MB), images (up to 5 MB) as image content; other binary files only report their size.",
+            "inputSchema": obj(json!({
+                "id": id,
+                "file": { "type": "string", "description": "File path from read_note's `files` or the note link, e.g. mi2x8k0a/design.md" }
+            }), &["id", "file"]),
+            "annotations": write(true, false)
         }
     ])
 }
@@ -644,6 +683,78 @@ fn arg_str<'a>(args: &'a Map<String, Value>, k: &str) -> R<&'a str> {
 
 fn changed() -> Effects {
     Effects { changed: true, ..Effects::default() }
+}
+
+fn files_json(dir: &Path, key: &str) -> Vec<Value> {
+    note_files(dir, key)
+        .into_iter()
+        .map(|(name, size)| json!({ "file": format!("{key}/{name}"), "size": size }))
+        .collect()
+}
+
+/// 笔记里引用文件的 Markdown：图片 `![](rel)`，其他 `[原文件名](rel)`（转义方式与前端 md.js 一致）
+fn file_link(name: &str, rel: &str) -> String {
+    if is_image_name(rel.rsplit('/').next().unwrap_or_default()) {
+        return format!("![]({rel})");
+    }
+    let mut label = String::new();
+    for c in name.rsplit(['/', '\\']).next().unwrap_or_default().trim().chars() {
+        if c.is_control() {
+            continue;
+        }
+        if matches!(c, '\\' | '`' | '*' | '~' | '[' | ']') {
+            label.push('\\');
+        }
+        label.push(c);
+    }
+    if label.is_empty() {
+        label = rel.rsplit('/').next().unwrap_or_default().to_string();
+    }
+    format!("[{label}]({rel})")
+}
+
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn base64_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = chunk.iter().enumerate().fold(0u32, |n, (i, &b)| n | u32::from(b) << (16 - 8 * i));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(B64[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// 解码 base64（也接受 URL 安全字母表、省略的 `=`、空白和 `data:...;base64,` 前缀）
+fn base64_decode(s: &str) -> Option<Vec<u8>> {
+    let s = s.split_once(";base64,").map_or(s, |(_, b)| b);
+    let mut out = Vec::with_capacity(s.len() / 4 * 3);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for c in s.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' => break,
+            c if c.is_ascii_whitespace() => continue,
+            _ => return None,
+        };
+        acc = acc << 6 | u32::from(v);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
 }
 
 /// 执行工具；调用方须已持有数据锁
@@ -731,11 +842,11 @@ fn run_tool(dir: &Path, name: &str, args: &Map<String, Value>) -> R<(Value, Effe
         "read_note" => {
             let id = normalize_task_id(arg_str(args, "id")?);
             let (_, _, key) = find_any(dir, &id)?;
-            let note = match key {
-                Some(k) => read_note_at(dir, &k)?,
-                None => String::new(),
+            let (note, files) = match key {
+                Some(k) => (read_note_at(dir, &k)?, files_json(dir, &k)),
+                None => (String::new(), Vec::new()),
             };
-            Ok((json!({ "id": id, "note": note }), Effects::default()))
+            Ok((json!({ "id": id, "note": note, "files": files }), Effects::default()))
         }
         "write_note" => {
             let id = normalize_task_id(arg_str(args, "id")?);
@@ -751,6 +862,68 @@ fn run_tool(dir: &Path, name: &str, args: &Map<String, Value>) -> R<(Value, Effe
             write_note_at(dir, &key, content, false)?;
             let fx = Effects { changed: true, notes: vec![key], ..Effects::default() };
             Ok((json!({ "id": id, "has_note": !content.trim().is_empty() }), fx))
+        }
+        "attach_file" => {
+            let id = normalize_task_id(arg_str(args, "id")?);
+            let name = arg_str(args, "name")?.trim();
+            let bytes = match (args.get("text").and_then(Value::as_str), args.get("base64").and_then(Value::as_str)) {
+                (Some(t), None) => t.as_bytes().to_vec(),
+                (None, Some(b)) => base64_decode(b).ok_or("Invalid base64 content")?,
+                _ => return Err("Pass exactly one of text or base64".into()),
+            };
+            if bytes.len() > MCP_FILE_MAX {
+                return Err("File too large (max 20 MB)".into());
+            }
+            let (done, line, key) = find_any(dir, &id)?;
+            let key = match key {
+                Some(k) => k,
+                None => note_key_at(dir, done, line)?,
+            };
+            let rel = save_note_file_at(dir, &key, name, &bytes)?;
+            let markdown = file_link(name, &rel);
+            let append = args.get("append").and_then(Value::as_bool).unwrap_or(true);
+            if append {
+                let note = read_note_at(dir, &key)?;
+                let note = note.trim_end();
+                let content = if note.is_empty() { markdown.clone() } else { format!("{note}\n{markdown}") };
+                write_note_at(dir, &key, &content, false)?;
+            }
+            let fx = Effects { changed: true, notes: vec![key], ..Effects::default() };
+            Ok((json!({ "id": id, "file": rel, "markdown": markdown, "appended": append }), fx))
+        }
+        "read_note_file" => {
+            let id = normalize_task_id(arg_str(args, "id")?);
+            let (_, _, key) = find_any(dir, &id)?;
+            let file = arg_str(args, "file")?.trim();
+            // 也接受整条 Markdown 链接，如 [design.md](mi2x8k0a/design.md)
+            let file = file.rsplit_once('(').map_or(file, |(_, r)| r.trim_end_matches(')'));
+            let name = file.rsplit('/').next().unwrap_or_default();
+            let key = key.ok_or_else(|| format!("Task {id} has no note"))?;
+            let missing = || format!("File not found in this task's note: {file}. Call read_note to see its files.");
+            if file.contains('/') && file.rsplit_once('/').map(|(k, _)| k) != Some(key.as_str()) {
+                return Err(missing());
+            }
+            let rel = format!("{key}/{name}");
+            let path = note_file_path(dir, &rel).filter(|p| p.is_file()).ok_or_else(missing)?;
+            let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            let mut out = json!({ "id": id, "file": rel, "size": size });
+            if is_image_name(name) {
+                if size > MCP_IMAGE_MAX {
+                    out["note"] = json!("Image too large to return (max 5 MB)");
+                } else {
+                    let bytes = fs::read(&path).map_err(|e| format!("Read failed: {e}"))?;
+                    out["image"] = json!({ "data": base64_encode(&bytes), "mimeType": image_mime(name) });
+                }
+            } else {
+                match read_text_file(&path) {
+                    Ok((text, truncated)) => {
+                        out["text"] = json!(text);
+                        out["truncated"] = json!(truncated);
+                    }
+                    Err(_) => out["note"] = json!("Binary file; only text files and images can be read"),
+                }
+            }
+            Ok((out, Effects::default()))
         }
         _ => Err(format!("Unknown tool: {name}")),
     }
@@ -880,6 +1053,54 @@ mod tests {
         assert!(!notes_dir(&ctx.dir).join(format!("{key}.md")).exists(), "笔记随任务删除");
         assert_eq!(load_tasks(&ctx.dir).len(), 1);
         let _ = fs::remove_dir_all(&ctx.dir);
+    }
+
+    #[test]
+    fn note_files_via_tools() {
+        let ctx = test_ctx("files");
+        let id = ok(&ctx, "add_task", json!({ "text": "pay callback" }))["task"]["id"].as_str().unwrap().to_string();
+        ok(&ctx, "write_note", json!({ "id": id, "content": "waiting on the API doc" }));
+        let a = ok(&ctx, "attach_file", json!({ "id": id, "name": "退款 API [v2].md", "text": "# Refund\n" }));
+        let rel = a["file"].as_str().unwrap().to_string();
+        assert!(rel.ends_with("/api-v2.md"), "{rel}");
+        assert_eq!(a["markdown"], format!("[退款 API \\[v2\\].md]({rel})"));
+        let note = ok(&ctx, "read_note", json!({ "id": id }));
+        assert_eq!(note["note"], format!("waiting on the API doc\n{}\n", a["markdown"].as_str().unwrap()), "默认追加到末尾");
+        assert_eq!(note["files"], json!([{ "file": rel, "size": 9 }]));
+
+        let png = [0x89u8, b'P', b'N', b'G', 0, 1, 2];
+        let b = ok(&ctx, "attach_file", json!({ "id": id, "name": "shot.png", "base64": base64_encode(&png), "append": false }));
+        assert_eq!(b["markdown"], format!("![]({})", b["file"].as_str().unwrap()));
+        assert!(!ok(&ctx, "read_note", json!({ "id": id }))["note"].as_str().unwrap().contains("shot"), "append=false 不改正文");
+
+        let t = ok(&ctx, "read_note_file", json!({ "id": id, "file": a["markdown"] }));
+        assert_eq!((t["text"].as_str(), t["truncated"].as_bool()), (Some("# Refund\n"), Some(false)));
+        let r = call(&ctx, "read_note_file", json!({ "id": id, "file": "shot.png" }));
+        assert_eq!(r["content"][1]["type"], "image");
+        assert_eq!(base64_decode(r["content"][1]["data"].as_str().unwrap()).unwrap(), png);
+        assert!(r["structuredContent"].get("image").is_none());
+        for bad in ["zzzz/api-v2.md", "../todo.txt", "nope.md"] {
+            assert_eq!(call(&ctx, "read_note_file", json!({ "id": id, "file": bad }))["isError"], true, "{bad}");
+        }
+        assert_eq!(call(&ctx, "attach_file", json!({ "id": id, "name": "x", "text": "a", "base64": "YQ==" }))["isError"], true);
+        assert_eq!(call(&ctx, "attach_file", json!({ "id": id, "name": "x", "base64": "@@" }))["isError"], true);
+
+        // 没有笔记的任务：上传时自动建笔记
+        let id2 = ok(&ctx, "add_task", json!({ "text": "other" }))["task"]["id"].as_str().unwrap().to_string();
+        ok(&ctx, "attach_file", json!({ "id": id2, "name": "log.txt", "base64": "data:text/plain;base64,aGk" }));
+        let n2 = ok(&ctx, "read_note", json!({ "id": id2 }));
+        assert!(n2["note"].as_str().unwrap().starts_with("[log.txt]("));
+        assert_eq!(n2["files"][0]["size"], 2);
+        let _ = fs::remove_dir_all(&ctx.dir);
+    }
+
+    #[test]
+    fn base64_roundtrip() {
+        for s in ["", "f", "fo", "foo", "foob", "fooba", "foobar"] {
+            assert_eq!(base64_decode(&base64_encode(s.as_bytes())).unwrap(), s.as_bytes());
+        }
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+        assert_eq!(base64_decode("Zm9v\nYg").unwrap(), b"foob");
     }
 
     fn http(addr: SocketAddr, auth: Option<&str>, body: &str) -> String {
