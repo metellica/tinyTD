@@ -80,7 +80,7 @@ pub struct Settings {
     pub hotkey: String,
     /// 暂停（及隔天继续）时自动打开任务笔记
     pub auto_note: bool,
-    /// 笔记栏：`simple` 打开笔记时才展开、关掉后收起 | `split` 固定展开（窗口一直保持宽的）
+    /// 上次的窗口宽窄：`simple` 窄（只有列表，笔记打开时盖住列表）| `split` 宽（左边列表，右边笔记）
     pub layout: String,
 }
 
@@ -1994,6 +1994,12 @@ pub fn run() {
             app.manage(TrayItems { show, quit });
 
             apply_native(app.handle(), &settings);
+            // 主窗口以隐藏状态创建，先设好标题栏主题再显示：
+            // Windows 上对已显示的窗口设主题，标题栏要等下次激活才会重绘
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.show();
+                let _ = w.set_focus();
+            }
             let lock = Arc::new(Mutex::new(()));
             // MCP 服务改了数据：通知界面刷新，笔记窗口重新载入 / 随任务删除而关闭
             let handle = app.handle().clone();

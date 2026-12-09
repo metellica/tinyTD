@@ -77,9 +77,10 @@ const els = {
   paneOutlineBtn: $('btn-pane-outline'),
   paneAttach: $('btn-pane-attach'),
   panePop: $('btn-pane-pop'),
-  panePin: $('btn-pane-pin'),
+  paneBack: $('btn-pane-back'),
   paneClose: $('btn-pane-close'),
   paneEmpty: $('pane-empty'),
+  layoutBtn: $('btn-layout'),
 };
 
 /* ---------- 工具 ---------- */
@@ -102,7 +103,6 @@ const ICONS = {
   pencil: NoteEditor.PENCIL,
   outline: '<path d="M9 6h11M9 12h11M9 18h11"/><path d="M4.5 6h.01M4.5 12h.01M4.5 18h.01"/>',
   split: '<rect x="3" y="4.5" width="18" height="15" rx="2.5"/><path d="M10 4.5v15"/>',
-  pin: '<path d="M9.5 3.5h5l-.8 6.2 3.3 3.3H7l3.3-3.3z"/><path d="M12 13v7.5"/>',
 };
 
 function icon(name) {
@@ -293,7 +293,6 @@ async function tryRun(fn, okMsg) {
 /* ---------- 渲染 ---------- */
 
 function render() {
-  syncPaneVisible();
   applyLayout();
   // 重画列表时保住「记一句」输入框里的光标
   const a = document.activeElement;
@@ -459,13 +458,13 @@ function uidTag(t) {
 }
 
 // 有笔记的任务：标题右侧一个淡灰小标记；agent 改过还没看的笔记标记变成强调色并带圆点。
-// 右栏收着时，悬停标记预览笔记开头（不用展开窗口）
+// 窄窗口时，悬停标记预览笔记开头（宽窗口时右边就是笔记，不用预览）
 function noteMark(t) {
   const mark = document.createElement('span');
   mark.className = fresh.has(t.note) ? 'note-mark fresh' : 'note-mark';
   mark.title = tr(fresh.has(t.note) ? 'noteFresh' : 'hasNote');
   mark.appendChild(icon('notes'));
-  if (paneVisible) return mark;
+  if (wide) return mark;
   mark.addEventListener('mouseenter', () => {
     clearTimeout(peekTimer);
     peekTimer = setTimeout(() => showPeek(mark, t), 350);
@@ -474,7 +473,7 @@ function noteMark(t) {
   return mark;
 }
 
-// 右栏收着时：标题下方一行笔记摘要
+// 窄窗口时：标题下方一行笔记摘要
 function noteSum(t) {
   const sum = document.createElement('div');
   sum.className = 'note-sum';
@@ -482,7 +481,7 @@ function noteSum(t) {
   return sum;
 }
 
-// 单击条目（圆圈、把手、行尾按钮、记一句的输入框以外）：在右栏打开笔记
+// 单击条目（圆圈、把手、行尾按钮、记一句的输入框以外）：打开笔记（宽窗口在右边，窄窗口铺满窗口）
 function onRowClick(row, scope, t) {
   row.addEventListener('click', (e) => {
     if (e.composedPath().some((n) => n.matches?.('.check, .handle, .act, .proj, .uid, .jot'))) return;
@@ -542,7 +541,7 @@ function renderTask(t) {
   text.title = tr('clickOpen');
   body.appendChild(text);
   body.appendChild(metaEl(t, false));
-  if (!paneVisible && t.has_note && t.note_summary) body.appendChild(noteSum(t));
+  if (!wide && t.has_note && t.note_summary) body.appendChild(noteSum(t));
   if (jot?.uid === t.uid) body.appendChild(jotInput(t));
   row.appendChild(body);
 
@@ -600,7 +599,7 @@ function renderDone(t) {
   text.title = tr('clickNote');
   body.appendChild(text);
   body.appendChild(metaEl(t, true));
-  if (!paneVisible && t.has_note && t.note_summary) body.appendChild(noteSum(t));
+  if (!wide && t.has_note && t.note_summary) body.appendChild(noteSum(t));
   row.appendChild(body);
 
   if (t.has_note) row.appendChild(noteMark(t));
@@ -712,26 +711,28 @@ els.dir.addEventListener('click', () => {
   invoke('open_data_dir').catch((e) => toast(tErr(e), true));
 });
 
-/* ---------- 笔记：右栏 ---------- */
+/* ---------- 笔记 ---------- */
 
-// 单击任务：在右栏打开它的笔记。右栏收着时窗口临时变宽（往屏幕内侧扩），收起后恢复原来的宽度；
-// 📌 固定后右栏一直开着。笔记有内容时先显示阅读视图（完整渲染），双击 / E / ✎ 进入编辑。
-// 暂停任务时不展开右栏：任务下方出现一行「停在哪？」，回车后带着时间记到笔记最前面。
+// 单击任务打开它的笔记，窗口大小不变：宽窗口时在右栏，窄窗口时盖住列表（← / Esc 回到列表）。
+// 笔记有内容时先显示阅读视图（完整渲染），双击 / E / ✎ 进入编辑。
+// 暂停任务时不打开笔记：任务下方出现一行「停在哪？」，回车后带着时间记到笔记最前面。
 
 const { noteSrc, placeCaret } = NoteEditor;
 const NOTE_WIN_KEY = 'tinytd.noteWin'; // 独立笔记窗口上次的尺寸
 
-let card = null; // 右栏里正在看的任务
+let card = null; // 正在看的笔记（宽窗口在右栏，窄窗口铺满窗口）
 let cardOpening = false;
 let pickNoteFiles = () => {}; // 「添加文件」：编辑器挂好后才有
 let noteQueue = Promise.resolve(); // 笔记保存、改名等按顺序执行
-let paneVisible = false; // 右栏是否展开（固定，或临时打开着笔记）
+let wide = false; // 窗口够宽：左边列表、右边笔记；否则笔记打开时盖住列表
 let jot = null; // { uid, text }：暂停后在任务下方记一句
 let rendering = false;
 const fresh = new Set(); // agent 改过、还没看过的笔记编号（只在内存里，重启清空）
 
 const sameTask = (a, b) => a.created === b.created && a.text === b.text;
 const isCardOf = (scope, t) => !!card && card.scope === scope && card.id === t.id;
+// 不在输入时的键盘焦点：列表；窄窗口笔记盖住列表时放在笔记上（方向键、翻页滚动笔记）
+const focusBase = () => (wide || !card ? els.list : els.paneScroll).focus({ preventScroll: true });
 
 // 按 id 找任务；行序变了（排序、删除）就按创建时间 + 文本找回
 function findTask(scope, ref) {
@@ -809,10 +810,10 @@ function setNoteMode(mode, { line = null } = {}) {
   if (c.dirty) saveNote(c, false);
   NoteEditor.setMode(els.noteBox, 'read');
   paintRead(c);
-  els.list.focus({ preventScroll: true });
+  focusBase();
 }
 
-/** 右栏底部的按钮、提示文字、提示条、大纲跟着当前状态走 */
+/** 笔记底部的按钮、提示文字、提示条、大纲跟着当前状态走 */
 function syncModeUi() {
   const c = card;
   const reading = !c || c.mode === 'read';
@@ -824,7 +825,7 @@ function syncModeUi() {
   renderOutline();
 }
 
-/** 在右栏打开任务的笔记。focus：'title' | 'note' | 'none'；stamp：在笔记顶部插入「⏸ 时间」并把光标放在其下 */
+/** 打开任务的笔记（宽窗口在右栏，窄窗口铺满窗口）。focus：'title' | 'note' | 'none'；stamp：在笔记顶部插入「⏸ 时间」并把光标放在其下 */
 async function openCard(scope, t, { focus = 'note', stamp = false } = {}) {
   if (isCardOf(scope, t)) {
     if (stamp) {
@@ -839,7 +840,7 @@ async function openCard(scope, t, { focus = 'note', stamp = false } = {}) {
   cardOpening = true;
   try {
     closeCard(true);
-    syncPaneVisible(); // 先展开右栏（窗口变宽），笔记随后载入
+    applyLayout(); // 窄窗口：先切到笔记，内容随后载入
     await noteQueue; // 等上一篇保存完、列表刷新完
     t = findTask(scope, t);
     if (!t) return;
@@ -883,7 +884,7 @@ async function openCard(scope, t, { focus = 'note', stamp = false } = {}) {
     focusCard(focus, stamp);
   } finally {
     cardOpening = false;
-    if (!card) render(); // 没能打开：右栏收起或回到空状态
+    if (!card) render(); // 没能打开：回到列表或右栏的空状态
   }
 }
 
@@ -896,7 +897,7 @@ function focusCard(focus, stamp) {
     ed.focus();
     placeCaret(stamp && card.stamp ? card.stamp.nextSibling : ed.firstChild || ed);
   } else {
-    els.list.focus({ preventScroll: true });
+    focusBase();
   }
 }
 
@@ -1028,7 +1029,7 @@ function toggleTaskBox(line, on, input) {
   });
 }
 
-/** 关掉右栏里的笔记并保存（没固定时右栏随之收起，窗口恢复原来的宽度）。quiet：紧接着要打开另一篇，先不重画 */
+/** 关掉笔记并保存（宽窗口时右栏回到空状态，窄窗口时回到列表）。quiet：紧接着要打开另一篇，先不重画 */
 function closeCard(quiet = false) {
   const c = card;
   if (!c) return;
@@ -1059,12 +1060,12 @@ async function openNoteWindow(key, title) {
 }
 
 /** 在独立窗口打开当前笔记（可调大小，适合长代码、截图）。
- *  没固定右栏时右栏随即收起；固定时右栏保持选中，改为只读，编辑去独立窗口 */
+ *  窄窗口时笔记随即关掉、回到列表；宽窗口时右栏保持选中，改为只读，编辑去独立窗口 */
 function popOutCard() {
   const c = card;
   if (!c) return;
   if (c.conflict) return void toast(tr('conflictFirst'), true);
-  const keep = pinned();
+  const keep = wide;
   if (keep) {
     commitTitle();
     if (c.mode === 'edit') NoteEditor.dropEmptyStamp(c);
@@ -1193,7 +1194,7 @@ function submitJot(rerender = true) {
   });
 }
 
-// 暂停：任务下方记一句（笔记正打开着就直接在笔记里插分隔）；继续有笔记的任务：在右栏打开，接上当时的上下文
+// 暂停：任务下方记一句（笔记正打开着就直接在笔记里插分隔）；继续有笔记的任务：打开笔记，接上当时的上下文
 async function autoOpenCard(t, from, to) {
   if (!settings.auto_note) return;
   const cur = findTask('todo', t);
@@ -1207,7 +1208,7 @@ async function autoOpenCard(t, from, to) {
   }
 }
 
-// 列表刷新后核对右栏里的任务（行号可能已变）；找不到、或已不在当前筛选里就关掉
+// 列表刷新后核对打开着的笔记属于哪个任务（行号可能已变）；找不到、或已不在当前筛选里就关掉
 function reconcileCard() {
   if (jot && !state.tasks.some((x) => x.uid === jot.uid)) jot = null;
   if (!card) return;
@@ -1232,23 +1233,16 @@ async function ensureCardKey(c) {
   return c.key;
 }
 
-/* ---------- 右栏 ---------- */
+/* ---------- 笔记栏 ---------- */
 
 function renderPane() {
-  if (!paneVisible) return;
+  if (els.pane.hidden) return;
   const t = card && findTask(card.scope, card);
   els.pane.classList.toggle('empty', !t);
   els.paneEmpty.hidden = !!t;
   if (!t) {
-    // 固定着、没选任务：提示选一个，也可以取消固定
-    const empty = emptyEl('notes', tr('paneEmpty'));
-    const unpin = document.createElement('button');
-    unpin.type = 'button';
-    unpin.className = 'read-write';
-    unpin.textContent = tr('unpinShort');
-    unpin.addEventListener('click', () => setPinned(false));
-    empty.appendChild(unpin);
-    els.paneEmpty.replaceChildren(empty);
+    // 宽窗口、没选任务：提示选一个（正在载入时先空着）
+    els.paneEmpty.replaceChildren(...(cardOpening ? [] : [emptyEl('notes', tr('paneEmpty'))]));
     els.paneOutline.hidden = true;
     return;
   }
@@ -1284,7 +1278,7 @@ function renderOutline() {
   els.paneOutlineBtn.classList.toggle('on', outlineOn);
   applyLatest();
   const read = els.noteRead;
-  const show = paneVisible && !!card && outlineOn && card.mode === 'read';
+  const show = wide && !!card && outlineOn && card.mode === 'read';
   const heads = show ? [...read.children].filter((n) => /^H[1-6]$/.test(n.nodeName)) : [];
   const files = show ? [...read.querySelectorAll('.att, img')] : [];
   box.hidden = !heads.length && !files.length;
@@ -1342,7 +1336,7 @@ function renderOutline() {
   box.replaceChildren(...parts);
 }
 
-/* ---------- 右栏收着时：悬停笔记标记预览开头 ---------- */
+/* ---------- 窄窗口时：悬停笔记标记预览开头 ---------- */
 
 let peekTimer = 0;
 const peekEl = document.createElement('div');
@@ -1351,7 +1345,7 @@ peekEl.hidden = true;
 document.body.appendChild(peekEl);
 
 async function showPeek(mark, t) {
-  if (!t.note || paneVisible || !mark.isConnected) return;
+  if (!t.note || wide || !mark.isConnected) return;
   let doc;
   try {
     doc = await invoke('read_note', { key: t.note });
@@ -1377,23 +1371,36 @@ function hidePeek() {
 }
 els.list.addEventListener('scroll', hidePeek);
 
-/* ---------- 窗口：右栏展开时变宽，收起时恢复 ---------- */
+/* ---------- 窗口：宽窄由用户决定（◫ / Ctrl+\ 或直接拖），布局跟着窗口宽度走 ---------- */
 
-// 收着（只有列表）和展开（列表 + 右栏）各自记住窗口大小；没记过时用默认值
+// 窄窗口只有列表，点任务后笔记盖住列表（← 回到列表）；宽窗口左边列表、右边笔记。
+// 两种宽度各自记住窗口大小；没记过时用默认值。点任务永远不改窗口大小
+const WIDE_MIN = 700;
+const MIN_W = 340;
 const LAYOUTS = {
-  simple: { w: 380, minW: 340, minH: 520 },
-  split: { w: 1080, minW: 720, minH: 480 },
+  simple: { w: 380, minH: 520 },
+  split: { w: 1080, minH: 480 },
 };
 const SIZE_KEY = 'tinytd.size.';
 const SIDE_KEY = 'tinytd.sideW';
-const pinned = () => settings.layout === 'split';
+const modeOfWidth = () => (innerWidth >= WIDE_MIN ? 'split' : 'simple');
 
 function applyLayout() {
-  document.documentElement.classList.toggle('split', paneVisible);
-  els.pane.hidden = els.splitHandle.hidden = !paneVisible;
-  els.panePin.classList.toggle('on', pinned());
-  els.panePin.title = tr(pinned() ? 'unpinPane' : 'pinPane');
-  if (!paneVisible) els.paneOutline.hidden = true;
+  const w = modeOfWidth() === 'split';
+  const changed = w !== wide;
+  if (changed) {
+    wide = w;
+    hidePeek();
+  }
+  const reading = !!card || cardOpening;
+  document.documentElement.classList.toggle('split', wide);
+  els.pane.hidden = !wide && !reading;
+  els.splitHandle.hidden = !wide;
+  els.layoutBtn.classList.toggle('on', wide);
+  els.layoutBtn.title = tr(wide ? 'layoutNarrow' : 'layoutWide');
+  if (!wide) els.paneOutline.hidden = true;
+  // 宽窄变了：键盘焦点跟到看得见的那一边（列表 / 盖住列表的笔记）
+  if (changed && (document.activeElement === els.list || document.activeElement === els.paneScroll)) focusBase();
 }
 
 // 最大化时不记、不动窗口大小（问窗口本身；浏览器里调试时按宽度估计）
@@ -1405,7 +1412,7 @@ let resizing = 0;
 
 async function rememberSize() {
   if (resizing) return;
-  const key = SIZE_KEY + (paneVisible ? 'split' : 'simple');
+  const key = SIZE_KEY + modeOfWidth();
   const size = { w: innerWidth, h: innerHeight };
   if (await maximized()) return;
   try {
@@ -1416,13 +1423,12 @@ async function rememberSize() {
 async function resizeFor(mode) {
   resizing++;
   try {
-    if (await maximized()) return;
     const L = LAYOUTS[mode];
     let size = null;
     try {
       size = JSON.parse(localStorage.getItem(SIZE_KEY + mode));
     } catch {}
-    const args = { width: size?.w || L.w, height: size?.h || Math.max(innerHeight, L.minH), minWidth: L.minW, minHeight: L.minH };
+    const args = { width: size?.w || L.w, height: size?.h || Math.max(innerHeight, L.minH), minWidth: MIN_W, minHeight: L.minH };
     await invoke('resize_main', args).catch((e) => toast(tErr(e), true));
     await new Promise((r) => setTimeout(r, 150)); // 等窗口尺寸真正生效
   } finally {
@@ -1430,30 +1436,34 @@ async function resizeFor(mode) {
   }
 }
 
-// 固定着、或打开着笔记时展开右栏；状态变了才调整窗口
-function syncPaneVisible() {
-  const want = pinned() || !!card || cardOpening;
-  if (want === paneVisible) return;
-  rememberSize();
+/** ◫ 在窄、宽两种窗口大小之间切换（最大化时也会先还原）；打开着的笔记跟着过去 */
+async function toggleWide() {
+  if (resizing) return;
+  const to = wide ? 'simple' : 'split';
   hidePeek();
-  paneVisible = want;
-  applyLayout();
-  resizeFor(want ? 'split' : 'simple');
+  if (card && card.dirty) saveNote(card, false);
+  await rememberSize();
+  saveSettings({ layout: to });
+  await resizeFor(to);
+  render();
+  els.list.querySelector('.row.selected')?.scrollIntoView({ block: 'nearest' });
 }
 
-/** 📌 固定右栏：窗口一直保持宽的；取消固定且没在看笔记时右栏收起 */
-function setPinned(on) {
-  if (pinned() === on) return;
-  saveSettings({ layout: on ? 'split' : 'simple' });
-  render();
+// 用户自己拖动窗口：记下大小；越过宽窄分界时记住新的宽窄（下次启动按它恢复）
+async function onUserResize() {
+  if (resizing || (await maximized())) return;
+  rememberSize();
+  const mode = modeOfWidth();
+  if (settings.layout !== mode) saveSettings({ layout: mode });
 }
 
 let sizeTimer = 0;
 window.addEventListener('resize', () => {
   hidePeek();
+  if ((modeOfWidth() === 'split') !== wide) render();
   clearTimeout(sizeTimer);
-  sizeTimer = setTimeout(rememberSize, 400);
-  if (paneVisible) setSideW(sideW);
+  sizeTimer = setTimeout(onUserResize, 400);
+  if (wide) setSideW(sideW);
 });
 
 // 中间的分隔条：拖动调整列表宽度，双击恢复默认
@@ -1486,7 +1496,7 @@ els.splitHandle.addEventListener('dblclick', () => {
   localStorage.removeItem(SIDE_KEY);
 });
 
-/* 键盘：右栏展开时 ↑/↓ 换任务；Enter / E 编辑；Esc 从编辑回到阅读，再按关掉笔记；Ctrl+\ 固定右栏 */
+/* 键盘：宽窗口时 ↑/↓ 换任务；Enter / E 编辑；Esc 从编辑回到阅读，再按关掉笔记；Ctrl+\ 切换窗口宽窄 */
 function moveSelection(delta) {
   if (cardOpening) return;
   const rows = [...els.list.querySelectorAll('.row')];
@@ -1502,11 +1512,11 @@ window.addEventListener('keydown', (e) => {
   if (recording || !els.settings.hidden) return;
   if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.code === 'Backslash') {
     e.preventDefault();
-    return void setPinned(!pinned());
+    return void toggleWide();
   }
   if (e.ctrlKey || e.altKey || e.metaKey || e.isComposing) return;
   if (e.target.closest?.('input, textarea, select, [contenteditable="true"]')) return;
-  if (paneVisible && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+  if (wide && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
     e.preventDefault();
     moveSelection(e.key === 'ArrowDown' ? 1 : -1);
   } else if (card?.mode === 'read' && (e.key === 'e' || e.key === 'E' || e.key === 'Enter')) {
@@ -1528,7 +1538,7 @@ els.paneTitle.addEventListener('keydown', (e) => {
       card.titleDraft = null;
       els.paneTitle.value = card.text;
     }
-    els.list.focus({ preventScroll: true });
+    focusBase();
   }
 });
 els.paneTitle.addEventListener('blur', () => commitTitle());
@@ -1642,12 +1652,13 @@ async function reloadCardNote(c, quiet = false) {
   els.paneAttach.addEventListener('click', () => pickNoteFiles());
   els.paneEdit.addEventListener('click', () => card && setNoteMode(card.mode === 'read' ? 'edit' : 'read'));
   els.panePop.addEventListener('click', popOutCard);
-  els.panePin.addEventListener('click', () => setPinned(!pinned()));
+  els.paneBack.addEventListener('click', () => closeCard());
   els.paneClose.addEventListener('click', () => closeCard());
+  els.layoutBtn.addEventListener('click', toggleWide);
+  els.layoutBtn.replaceChildren(icon('split'));
   els.paneOutlineBtn.replaceChildren(icon('outline'));
   els.paneAttach.replaceChildren(icon('clip'));
   els.panePop.replaceChildren(icon('popout'));
-  els.panePin.replaceChildren(icon('pin'));
   els.paneClose.replaceChildren(icon('x'));
   els.paneOutlineBtn.addEventListener('click', () => {
     outlineOn = !outlineOn;
@@ -1663,7 +1674,7 @@ async function reloadCardNote(c, quiet = false) {
     els.noteEditor.focus();
     placeCaret(els.noteEditor, true);
   });
-  // Esc：编辑时回到阅读；阅读时关掉笔记（没固定时右栏随之收起）
+  // Esc：编辑时回到阅读；阅读时关掉笔记（窄窗口时回到列表）
   window.addEventListener('keydown', (e) => {
     if (e.key !== 'Escape' || !card || recording || !els.settings.hidden) return;
     e.preventDefault();
@@ -1994,6 +2005,8 @@ if (!invoke) {
     .then((s) => {
       settings = { ...DEFAULT_SETTINGS, ...s };
       applySettings();
+      // 上次用的是宽窗口：恢复过去（窗口总以窄的尺寸创建）
+      if (settings.layout === 'split' && modeOfWidth() !== 'split') resizeFor('split').then(render);
     })
     .catch(() => {});
   invoke('data_dir')
@@ -2041,7 +2054,7 @@ if (!invoke) {
   window.addEventListener('focus', () => {
     if (document.activeElement !== document.body) return;
     if (card?.mode === 'edit') els.noteEditor.focus();
-    else if (card) els.list.focus({ preventScroll: true });
+    else if (card) focusBase();
     else els.add.focus();
   });
 }

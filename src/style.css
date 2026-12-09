@@ -76,7 +76,7 @@ body {
 button, input { font: inherit; color: inherit; }
 
 #app { display: flex; flex-direction: column; }
-.main-app#app { flex-direction: row; }
+.main-app#app { flex-direction: row; position: relative; }
 .side { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 
 svg.i { width: 14px; height: 14px; flex: none; display: block; }
@@ -1174,7 +1174,7 @@ select option { background: var(--bg); color: var(--text); }
 }
 .note-peek img { max-height: 110px; }
 
-/* ---------- 左右模式 ---------- */
+/* ---------- 宽窗口（左右）与笔记栏 ---------- */
 
 .split .side { flex: none; width: var(--side-w, 380px); }
 .row.selected, .row.selected:hover, .row.selected.doing { background: var(--accent-soft); }
@@ -1199,6 +1199,26 @@ select option { background: var(--bg); color: var(--text); }
 .split-handle:hover::after, .split-handle.dragging::after { background: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
 
 .pane { flex: 1; min-width: 0; }
+#pane-scroll:focus { outline: none; }
+/* 窄窗口：笔记盖在列表上面（列表的滚动位置保持不变），顶部「← 任务列表」返回 */
+:root:not(.split) .pane { position: absolute; inset: 0; z-index: 5; background: var(--bg); animation: fade-in 0.12s ease-out; }
+:root:not(.split) .pane .note-doc { padding: 14px 18px 36px; }
+:root:not(.split) .pane #pane-hint { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+:root:not(.split) #btn-pane-outline, :root.split .pane-back { display: none; }
+.pane-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin: 0 0 10px -6px;
+  padding: 3px 8px 3px 4px;
+  border: none;
+  border-radius: 6px;
+  background: none;
+  color: var(--sub);
+  font-size: calc(var(--fs) - 1px);
+  cursor: pointer;
+}
+.pane-back:hover { color: var(--accent); background: var(--accent-soft); }
 .pane-main { flex: 1; min-height: 0; display: flex; }
 .pane-main .note-scroll { min-width: 0; }
 .pane.empty > :not(.pane-empty) { display: none; }
