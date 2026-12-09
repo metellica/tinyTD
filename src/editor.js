@@ -470,29 +470,75 @@ const NoteEditor = (() => {
       );
     }
 
-    function open(file, name, { text, truncated }) {
-      if (!root) build();
-      rel = file;
+    function show(name, fileRel, truncated) {
+      rel = fileRel;
       title.textContent = name;
       root.querySelector('[data-act="open"]').title = tr('viewerOpen');
       root.querySelector('[data-act="reveal"]').title = tr('fileReveal');
       root.querySelector('[data-act="close"]').title = tr('close');
-      if (/\.(md|markdown)$/.test(file)) {
-        body.className = 'doc-view';
-        body.innerHTML = MD.toHtml(text, () => '');
-        body.querySelectorAll('img[src=""], .att').forEach((n) => n.replaceWith(n.nodeName === 'IMG' ? n.dataset.src : n.textContent)); // 指向别处的路径在这里无效
-      } else {
-        body.className = 'doc-view plain';
-        body.textContent = text;
-      }
+      root.querySelector('[data-act="open"]').hidden = root.querySelector('[data-act="reveal"]').hidden = !fileRel;
       more.hidden = !truncated;
       more.textContent = tr('fileTruncated');
       root.hidden = false;
       root.querySelector('.text-body').scrollTop = 0;
     }
 
-    return { open };
+    function open(file, name, { text, truncated }) {
+      if (!root) build();
+      if (/\.(md|markdown)$/.test(file)) {
+        body.className = 'doc-view note-read';
+        body.innerHTML = MD.render(text, () => '');
+        body.querySelectorAll('img[src=""], .att').forEach((n) => n.replaceWith(n.nodeName === 'IMG' ? n.dataset.src : n.textContent)); // 指向别处的路径在这里无效
+        body.querySelectorAll('input[type="checkbox"]').forEach((n) => (n.disabled = true));
+      } else {
+        body.className = 'doc-view plain';
+        body.textContent = text;
+      }
+      show(name, file, truncated);
+    }
+
+    /** 冲突时对比两个版本：- 对方（磁盘上的）/ + 我的 */
+    function diff(name, ops) {
+      if (!root) build();
+      body.className = 'doc-view plain diff';
+      body.replaceChildren(
+        ...ops.map(([t, s]) => {
+          const line = document.createElement('div');
+          line.className = t === '-' ? 'del' : t === '+' ? 'add' : 'same';
+          line.textContent = `${t} ${s}`;
+          return line;
+        }),
+      );
+      show(name, '', false);
+    }
+
+    return { open, diff };
   })();
+
+  /** 按行对比（最长公共子序列）；太大时不细比，整段列出 */
+  function diffLines(a, b) {
+    const x = a.replace(/\n+$/, '').split('\n');
+    const y = b.replace(/\n+$/, '').split('\n');
+    if (x.length * y.length > 4e6) return [...x.map((s) => ['-', s]), ...y.map((s) => ['+', s])];
+    const w = y.length + 1;
+    const dp = new Uint32Array((x.length + 1) * w);
+    for (let i = x.length - 1; i >= 0; i--) {
+      for (let j = y.length - 1; j >= 0; j--) {
+        dp[i * w + j] = x[i] === y[j] ? dp[(i + 1) * w + j + 1] + 1 : Math.max(dp[(i + 1) * w + j], dp[i * w + j + 1]);
+      }
+    }
+    const ops = [];
+    let i = 0;
+    let j = 0;
+    while (i < x.length && j < y.length) {
+      if (x[i] === y[j]) ops.push([' ', x[i++]]), j++;
+      else if (dp[(i + 1) * w + j] >= dp[i * w + j + 1]) ops.push(['-', x[i++]]);
+      else ops.push(['+', y[j++]]);
+    }
+    while (i < x.length) ops.push(['-', x[i++]]);
+    while (j < y.length) ops.push(['+', y[j++]]);
+    return ops;
+  }
 
   /** 点击笔记里的文件：文本类在应用内预览，其他交给系统程序；reveal 时在文件夹中定位 */
   async function openFile(chip, reveal, toast) {
@@ -653,6 +699,16 @@ const NoteEditor = (() => {
         }
         return;
       }
+      if (e.key === 'Tab' && plain) {
+        // 列表里 Tab / Shift+Tab：缩进成子项 / 退回上一级
+        const n = getSelection().anchorNode;
+        const li = (n?.nodeType === 1 ? n : n?.parentElement)?.closest?.('li');
+        if (li && ed.contains(li)) {
+          e.preventDefault();
+          document.execCommand(e.shiftKey ? 'outdent' : 'indent');
+          return;
+        }
+      }
       if ((e.key === ' ' || e.key === 'Enter') && plain && !e.shiftKey) autoFormat(e, ed);
     });
 
@@ -731,5 +787,134 @@ const NoteEditor = (() => {
     return { pickFiles };
   }
 
-  return { attach, decorate, noteSrc, placeCaret, placeholderLine, insertStamp, dropEmptyStamp, copyText };
+  /* ---------- 阅读视图：渲染后的 Markdown，双击 / E 进入编辑 ---------- */
+
+  const PENCIL = '<path d="M4 20h4L19 9a2.8 2.8 0 0 0-4-4L4 16z"/><path d="M13.5 6.5l4 4"/>';
+
+  /** 显示一篇笔记；没有内容时给出「写笔记」入口。fold：长代码块折叠（小窗） */
+  function renderRead(el, md, fold) {
+    if (md.trim()) {
+      el.innerHTML = MD.render(md, noteSrc);
+      if (fold) for (const pre of el.querySelectorAll('pre')) if (lineCount(pre) > FOLD_LINES) setFold(pre, true);
+      return;
+    }
+    el.innerHTML =
+      `<div class="read-empty"><span></span>` +
+      `<button type="button" class="read-write" data-act="write">${svg(PENCIL)}<span></span></button></div>`;
+    el.querySelector('.read-empty > span').textContent = tr('noteEmptyRead');
+    el.querySelector('.read-write > span').textContent = tr('writeNote');
+  }
+
+  /**
+   * 给阅读视图挂上交互：点图片看大图、点文件打开、点链接直接打开、勾任务框、双击进入编辑。
+   * hooks：toast(msg, isErr)；toggle(line, on, input)：勾选了第 line 行的任务框；edit(line)：进入编辑（line 为双击处的原文行号）
+   */
+  function reader(el, { toast, toggle, edit }) {
+    el.addEventListener('click', (e) => {
+      const t = e.target;
+      if (t.matches?.('input[type="checkbox"][data-line]')) return void toggle(+t.dataset.line, t.checked, t);
+      if (t.nodeName === 'IMG') {
+        const imgs = [...el.querySelectorAll('img')];
+        return void Viewer.open(imgs, imgs.indexOf(t));
+      }
+      const chip = t.closest?.('.att');
+      if (chip) return void openFile(chip, e.shiftKey, toast);
+      const href = t.closest?.('a')?.getAttribute('href') || t.closest?.('.md-link')?.dataset.mdHref;
+      if (href) {
+        e.preventDefault();
+        if (MD.SAFE_URL.test(href)) call('open_link', { url: href }).catch((err) => toast(tErr(err), true));
+        return;
+      }
+      const pre = t.closest?.('pre.fold');
+      if (pre) return void setFold(pre, false);
+      if (t.closest?.('[data-act="write"]')) edit(null);
+    });
+    el.addEventListener('dblclick', (e) => {
+      if (e.target.closest?.('img, .att, a, .md-link, input, pre, .read-empty')) return;
+      const line = e.target.closest?.('[data-line]')?.dataset.line;
+      edit(line == null ? null : +line);
+    });
+    el.addEventListener('mouseover', (e) => {
+      const chip = e.target.closest?.('.att');
+      if (chip) chip.title = `${chip.textContent}\n${tr('fileTip')}`;
+      const a = e.target.closest?.('a, .md-link');
+      if (a) a.title = a.getAttribute('href') || a.dataset.mdHref || '';
+    });
+    codeTools(el, { toast, fold: true });
+  }
+
+  /** 进入编辑时把光标放到阅读视图里双击的那一行（按原文行号对应） */
+  function caretToLine(ed, line) {
+    let hit = null;
+    if (line != null) {
+      for (const n of ed.querySelectorAll('[data-line]')) if (+n.dataset.line <= line) hit = n;
+    }
+    if (hit) placeCaret(hit, !/^(PRE|UL|OL)$/.test(hit.nodeName));
+    else placeCaret(ed.firstChild || ed);
+  }
+
+  /** 看 / 改两种状态：box 上的 class 决定显示阅读视图还是编辑器 */
+  function setMode(box, mode) {
+    box.classList.toggle('reading', mode === 'read');
+    box.classList.toggle('editing', mode !== 'read');
+  }
+
+  /* ---------- 冲突：保存时发现笔记在打开之后被别处改过 ---------- */
+
+  const CONFLICT = '笔记已被其他地方修改'; // 与后端 NOTE_CONFLICT 一致
+  const isConflict = (e) => String(e) === CONFLICT;
+
+  /** 「都保留」：对方的版本在前，我的版本接在「⇄ 我的版本 时间」分隔后面 */
+  function mergeBoth(theirs, mine) {
+    if (!theirs.trim()) return mine;
+    if (!mine.trim() || theirs.trim() === mine.trim()) return theirs;
+    return `${theirs.trimEnd()}\n### ⇄ ${tr('conflictMineHead')} ${localTs()}\n${mine.trim()}`;
+  }
+
+  /** 笔记上方的提示条：kind 为 'conflict'（冲突，给出处理方式）、'locked'（已在独立窗口打开）或 null */
+  function bar(el, kind, onAct) {
+    el.hidden = !kind;
+    el.className = kind ? `note-bar ${kind}` : 'note-bar';
+    if (!kind) return void el.replaceChildren();
+    const acts = kind === 'conflict' ? ['diff', 'theirs', 'mine', 'both'] : ['go'];
+    const label = { diff: 'conflictDiff', theirs: 'conflictTheirs', mine: 'conflictMine', both: 'conflictBoth', go: 'noteLockedGo' };
+    const msg = document.createElement('span');
+    msg.className = 'note-bar-msg';
+    msg.textContent = tr(kind === 'conflict' ? 'conflictMsg' : 'noteLocked');
+    el.replaceChildren(
+      msg,
+      ...acts.map((a) => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = a === 'both' || a === 'go' ? 'primary' : '';
+        b.textContent = tr(label[a]);
+        b.addEventListener('mousedown', (e) => e.preventDefault()); // 不抢走编辑器里的光标
+        b.addEventListener('click', () => onAct(a));
+        return b;
+      }),
+    );
+  }
+
+  return {
+    attach,
+    decorate,
+    noteSrc,
+    placeCaret,
+    placeholderLine,
+    insertStamp,
+    dropEmptyStamp,
+    copyText,
+    renderRead,
+    reader,
+    caretToLine,
+    setMode,
+    isConflict,
+    mergeBoth,
+    bar,
+    diffLines,
+    showDiff: (theirs, mine) => TextViewer.diff(tr('diffTitle'), diffLines(theirs, mine)),
+    openChip: (chip, toast) => openFile(chip, false, toast),
+    viewImages: (imgs, i) => Viewer.open(imgs, i),
+    PENCIL,
+  };
 })();

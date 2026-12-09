@@ -11,11 +11,16 @@
     <main id="note-scroll" class="note-scroll">
       <div class="note-doc">
         <h1 id="note-title" class="note-doc-title"></h1>
-        <div id="note-editor" contenteditable="true" spellcheck="false"></div>
+        <div id="note-box" class="note-box">
+          <div id="note-bar" class="note-bar" hidden></div>
+          <div id="note-read" class="doc-view note-read"></div>
+          <div id="note-editor" contenteditable="true" spellcheck="false"></div>
+        </div>
       </div>
     </main>
     <div class="note-hint note-foot">
-      <span data-i18n="noteHint"></span>
+      <span id="note-hint"></span>
+      <button id="btn-edit" class="icon-btn"></button>
       <button id="btn-attach" class="icon-btn" data-i18n-title="attachFile">
         <svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11.5l-7.8 7.8a5 5 0 0 1-7.1-7.1l8.5-8.5a3.3 3.3 0 0 1 4.7 4.7l-8.5 8.5a1.7 1.7 0 0 1-2.4-2.4l7.8-7.8"/></svg>
       </button>

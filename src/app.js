@@ -66,9 +66,28 @@ const els = {
   noteClose: $('btn-note-close'),
   notePop: $('btn-note-pop'),
   noteAttach: $('btn-note-attach'),
+  noteEdit: $('btn-note-edit'),
   noteTitle: $('note-title'),
   noteMeta: $('note-meta'),
+  noteHint: $('note-hint'),
+  noteBox: $('note-box'),
+  noteBar: $('note-bar'),
+  noteRead: $('note-read'),
   noteEditor: $('note-editor'),
+  layoutBtn: $('btn-layout'),
+  splitHandle: $('split-handle'),
+  pane: $('pane'),
+  paneScroll: $('pane-scroll'),
+  paneTitle: $('pane-title'),
+  paneMeta: $('pane-meta'),
+  paneHost: $('pane-host'),
+  paneOutline: $('pane-outline'),
+  paneHint: $('pane-hint'),
+  paneEdit: $('btn-pane-edit'),
+  paneOutlineBtn: $('btn-pane-outline'),
+  paneAttach: $('btn-pane-attach'),
+  panePop: $('btn-pane-pop'),
+  paneEmpty: $('pane-empty'),
 };
 
 /* ---------- 工具 ---------- */
@@ -88,6 +107,9 @@ const ICONS = {
   eye: '<path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.8"/>',
   eyeOff: '<path d="M4 4l16 16"/><path d="M10.2 5.7A9 9 0 0 1 12 5.5c6 0 9.5 6.5 9.5 6.5a16 16 0 0 1-2.9 3.6M6.5 7.3C3.9 9 2.5 12 2.5 12S6 18.5 12 18.5a8.6 8.6 0 0 0 4.4-1.2"/><path d="M10 10a2.8 2.8 0 0 0 4 4"/>',
   refresh: '<path d="M19.5 10.5A7.5 7.5 0 0 0 6 7.2L4.5 9"/><path d="M4.5 4.5V9H9"/><path d="M4.5 13.5A7.5 7.5 0 0 0 18 16.8l1.5-1.8"/><path d="M19.5 19.5V15H15"/>',
+  pencil: NoteEditor.PENCIL,
+  outline: '<path d="M9 6h11M9 12h11M9 18h11"/><path d="M4.5 6h.01M4.5 12h.01M4.5 18h.01"/>',
+  split: '<rect x="3" y="4.5" width="18" height="15" rx="2.5"/><path d="M10 4.5v15"/>',
 };
 
 function icon(name) {
@@ -280,6 +302,7 @@ async function tryRun(fn, okMsg) {
 function render() {
   const keep = captureFocus();
   renderList();
+  renderPane();
   mountEditor(keep);
 }
 
@@ -429,22 +452,43 @@ function uidTag(t) {
   return tag;
 }
 
-// 有笔记的任务：标题右侧一个淡灰小标记（不显示内容）
-function noteMark() {
+// 有笔记的任务：标题右侧一个淡灰小标记；agent 改过还没看的笔记标记变成强调色并带圆点。
+// 简单模式下悬停预览笔记开头，单击直接在独立窗口打开
+function noteMark(t) {
   const mark = document.createElement('span');
-  mark.className = 'note-mark';
-  mark.title = tr('hasNote');
+  mark.className = fresh.has(t.note) ? 'note-mark fresh' : 'note-mark';
+  mark.title = tr(fresh.has(t.note) ? 'noteFresh' : 'hasNote');
   mark.appendChild(icon('notes'));
+  if (isSplit()) return mark;
+  mark.title += ` · ${tr('notePeekOpen')}`;
+  mark.addEventListener('mouseenter', () => {
+    clearTimeout(peekTimer);
+    peekTimer = setTimeout(() => showPeek(mark, t), 350);
+  });
+  mark.addEventListener('mouseleave', hidePeek);
+  mark.addEventListener('click', (e) => {
+    e.stopPropagation();
+    hidePeek();
+    popOutTask(t);
+  });
   return mark;
 }
 
-// 卡片底部：笔记编辑区（编辑器节点在渲染后挂进来）+ 全屏、新窗口、收起按钮
+// 简单模式：标题下方一行笔记摘要
+function noteSum(t) {
+  const sum = document.createElement('div');
+  sum.className = 'note-sum';
+  sum.textContent = t.note_summary;
+  return sum;
+}
+
+// 卡片底部：笔记区（阅读视图 / 编辑器在渲染后挂进来）+ 编辑或添加文件、全屏、新窗口、收起按钮
 function cardParts(row, body) {
   const host = document.createElement('div');
   host.className = 'card-note';
-  // 点到笔记区空白处：光标放到末尾
+  // 编辑时点到笔记区空白处：光标放到末尾
   host.addEventListener('mousedown', (e) => {
-    if (e.target !== host) return;
+    if (e.target !== host || card?.mode !== 'edit') return;
     e.preventDefault();
     els.noteEditor.focus();
     placeCaret(els.noteEditor, true);
@@ -452,9 +496,12 @@ function cardParts(row, body) {
   body.appendChild(host);
   const full = actionBtn(tr('fullscreen'), 'expand');
   full.addEventListener('click', () => setCardFull(true));
-  const att = actionBtn(tr('attachFile'), 'clip');
+  // 阅读时是「编辑」，编辑时是「添加文件」
+  const reading = card?.mode === 'read';
+  const att = actionBtn(tr(reading ? 'editNote' : 'attachFile'), reading ? 'pencil' : 'clip');
+  att.classList.add('mode-act');
   att.addEventListener('mousedown', (e) => e.preventDefault()); // 不抢走笔记里的光标
-  att.addEventListener('click', () => pickNoteFiles());
+  att.addEventListener('click', () => (card?.mode === 'read' ? setNoteMode('edit') : pickNoteFiles()));
   row.appendChild(att);
   row.appendChild(full);
   const pop = actionBtn(tr('popout'), 'popout');
@@ -465,11 +512,12 @@ function cardParts(row, body) {
   row.appendChild(fold);
 }
 
-// 单击条目（圆圈、把手、行尾按钮以外）展开卡片；点在标题上则直接编辑标题
+// 单击条目（圆圈、把手、行尾按钮以外）：简单模式下展开卡片，点在标题上则直接编辑标题；左右模式下选中，右栏显示笔记
 function onRowClick(row, scope, t) {
   row.addEventListener('click', (e) => {
     if (row.classList.contains('expanded')) return;
     if (e.composedPath().some((n) => n.matches?.('.check, .handle, .act, .proj, .uid'))) return;
+    if (isSplit()) return void openCard(scope, t, { focus: 'none' });
     const onText = e.composedPath().some((n) => n.matches?.('.text'));
     openCard(scope, t, { focus: onText && scope === 'todo' ? 'title' : 'note' });
   });
@@ -479,9 +527,14 @@ const CIRCLE_TITLE = { todo: 'circleTodo', doing: 'circleDoing', paused: 'circle
 
 function renderTask(t) {
   const status = statusOf(t);
-  const open = isCardOf('todo', t);
+  const open = !isSplit() && isCardOf('todo', t);
   const row = document.createElement('div');
-  row.className = ['row', status === 'todo' ? '' : status, open ? 'expanded' : ''].filter(Boolean).join(' ');
+  row.className = [
+    'row',
+    status === 'todo' ? '' : status,
+    open ? 'expanded' : '',
+    isSplit() && isCardOf('todo', t) ? 'selected' : '',
+  ].filter(Boolean).join(' ');
   row.dataset.id = t.id;
 
   if (status === 'doing') {
@@ -532,10 +585,11 @@ function renderTask(t) {
     body.appendChild(text);
   }
   body.appendChild(metaEl(t, false));
+  if (!open && !isSplit() && t.has_note && t.note_summary) body.appendChild(noteSum(t));
   row.appendChild(body);
 
   if (open) cardParts(row, body);
-  else if (t.has_note) row.appendChild(noteMark());
+  else if (t.has_note) row.appendChild(noteMark(t));
   row.appendChild(deleteBtn('todo', t));
   onRowClick(row, 'todo', t);
 
@@ -572,9 +626,9 @@ function renderTask(t) {
 }
 
 function renderDone(t) {
-  const open = isCardOf('done', t);
+  const open = !isSplit() && isCardOf('done', t);
   const row = document.createElement('div');
-  row.className = open ? 'row expanded' : 'row';
+  row.className = open ? 'row expanded' : isSplit() && isCardOf('done', t) ? 'row selected' : 'row';
   row.dataset.id = t.id;
 
   const mark = document.createElement('span');
@@ -590,10 +644,11 @@ function renderDone(t) {
   if (!open) text.title = tr('clickNote');
   body.appendChild(text);
   body.appendChild(metaEl(t, true));
+  if (!open && !isSplit() && t.has_note && t.note_summary) body.appendChild(noteSum(t));
   row.appendChild(body);
 
   if (open) cardParts(row, body);
-  else if (t.has_note) row.appendChild(noteMark());
+  else if (t.has_note) row.appendChild(noteMark(t));
   const restore = actionBtn(tr('restoreTitle'), 'undo');
   restore.addEventListener('click', () => {
     closeCardOf('done', t);
@@ -704,19 +759,23 @@ els.dir.addEventListener('click', () => {
 
 /* ---------- 任务卡片与笔记 ---------- */
 
-// 单击条目就地展开成卡片：标题可直接修改，下面是笔记（富文本，可贴图）。
-// 同一时间只展开一张；笔记编辑器只有一个 DOM 节点，在卡片与全屏面板之间移动。
+// 简单模式：单击条目就地展开成卡片，标题可直接修改，下面是笔记。
+// 左右模式：单击条目选中它，右栏显示笔记（样式与独立笔记窗口一致）。
+// 两种模式共用同一个「卡片」状态。笔记有内容时先显示阅读视图（完整渲染），双击 / E / ✎ 进入编辑。
+// 笔记区（提示条 + 阅读视图 + 编辑器）只有一份 DOM，在卡片、全屏页、右栏之间移动。
 
 const { noteSrc, placeCaret, placeholderLine } = NoteEditor;
 const NOTE_WIN_KEY = 'tinytd.noteWin'; // 独立笔记窗口上次的尺寸
 
-let card = null; // 当前展开的卡片
+let card = null; // 当前展开 / 选中的任务
 let cardOpening = false;
 let pickNoteFiles = () => {}; // 「添加文件」：编辑器挂好后才有
 let noteQueue = Promise.resolve(); // 笔记保存、改名等按顺序执行
 let noteCloseTimer = 0;
-const noteFullHost = els.noteEditor.parentElement;
+const noteFullHost = els.noteBox.parentElement;
+const fresh = new Set(); // agent 改过、还没看过的笔记编号（只在内存里，重启清空）
 
+const isSplit = () => settings.layout === 'split';
 const sameTask = (a, b) => a.created === b.created && a.text === b.text;
 const isCardOf = (scope, t) => !!card && card.scope === scope && card.id === t.id;
 
@@ -727,7 +786,6 @@ function findTask(scope, ref) {
   if (t && sameTask(t, ref)) return t;
   return list.find((x) => sameTask(x, ref)) || (ref.key && list.find((x) => x.note === ref.key)) || null;
 }
-
 
 /* 卡片标题：直接修改；Enter 跳到笔记，Esc 放弃修改并收起 */
 function titleInput(t) {
@@ -742,8 +800,7 @@ function titleInput(t) {
     if (e.key === 'Enter') {
       e.preventDefault();
       commitTitle();
-      els.noteEditor.focus();
-      placeCaret(els.noteEditor.firstChild || els.noteEditor);
+      noteFromTitle();
     } else if (e.key === 'Escape') {
       e.preventDefault();
       if (card) card.titleDraft = null;
@@ -752,6 +809,14 @@ function titleInput(t) {
   });
   input.addEventListener('blur', () => commitTitle());
   return input;
+}
+
+// 标题里按 Enter：去写笔记
+function noteFromTitle() {
+  if (!card) return;
+  if (card.mode !== 'edit') return void setNoteMode('edit');
+  els.noteEditor.focus();
+  placeCaret(els.noteEditor.firstChild || els.noteEditor);
 }
 
 function commitTitle() {
@@ -782,14 +847,23 @@ function captureFocus() {
   return { range: [r.startContainer, r.startOffset, r.endContainer, r.endOffset] };
 }
 
+// 笔记区现在该放在哪：全屏页、右栏，或展开的卡片里
+function noteHost() {
+  if (!card) return null;
+  if (card.full) return noteFullHost;
+  if (isSplit()) return els.paneHost;
+  return els.list.querySelector('.row.expanded .card-note');
+}
+
 function mountEditor(keep) {
+  const box = els.noteBox;
   const ed = els.noteEditor;
-  const host = !card ? null : card.full ? noteFullHost : els.list.querySelector('.row.expanded .card-note');
+  const host = noteHost();
   if (!host) {
-    if (ed.parentElement !== noteFullHost) noteFullHost.appendChild(ed);
+    if (box.parentElement !== noteFullHost) noteFullHost.appendChild(box);
     return;
   }
-  if (ed.parentElement !== host) host.appendChild(ed);
+  if (box.parentElement !== host) host.appendChild(box);
   if (!keep) return;
   if (keep.title !== undefined) {
     const input = els.list.querySelector('.row.expanded .title');
@@ -807,95 +881,196 @@ function mountEditor(keep) {
   }
 }
 
-/** 展开卡片。focus：'title' | 'note' | 'none'；stamp：在笔记顶部插入「⏸ 时间」并把光标放在其下 */
+/* 笔记的两种显示：阅读视图（完整渲染）与编辑器，都从 card.md 生成 */
+
+// 卡片里（小窗）长代码块折叠；全屏、右栏里不折叠
+const foldNote = (c) => !isSplit() && !c.full;
+
+function paintRead(c) {
+  NoteEditor.renderRead(els.noteRead, c.md, foldNote(c));
+  syncModeUi();
+}
+
+function fillEditor(c) {
+  const ed = els.noteEditor;
+  if (c.md.trim()) ed.innerHTML = MD.toHtml(c.md, noteSrc);
+  else ed.replaceChildren(placeholderLine());
+  NoteEditor.decorate(ed, foldNote(c));
+}
+
+function loadNote(c) {
+  fillEditor(c);
+  NoteEditor.setMode(els.noteBox, c.mode);
+  paintRead(c);
+}
+
+/** 阅读 ⇄ 编辑。line：从阅读视图双击进来时，光标放到原文的这一行 */
+function setNoteMode(mode, { line = null } = {}) {
+  const c = card;
+  if (!c) return;
+  if (mode === 'edit' && c.locked) return void invoke('focus_note_window', { key: c.key, stamp: false }).catch(() => {});
+  if (mode === 'read' && c.conflict) return void toast(tr('conflictFirst'), true);
+  if (c.mode === mode) {
+    if (mode === 'edit') els.noteEditor.focus();
+    return;
+  }
+  c.mode = mode;
+  if (mode === 'edit') {
+    if (!c.dirty) fillEditor(c);
+    NoteEditor.setMode(els.noteBox, 'edit');
+    els.noteEditor.focus();
+    NoteEditor.caretToLine(els.noteEditor, line);
+    syncModeUi();
+    return;
+  }
+  NoteEditor.dropEmptyStamp(c);
+  if (c.dirty) saveNote(c, false);
+  if (els.noteEditor.contains(document.activeElement)) document.activeElement.blur();
+  NoteEditor.setMode(els.noteBox, 'read');
+  paintRead(c);
+  if (isSplit() && !c.full) els.list.focus({ preventScroll: true });
+}
+
+/** 按钮、提示文字、提示条、大纲跟着当前状态走 */
+function syncModeUi() {
+  const c = card;
+  const reading = !c || c.mode === 'read';
+  const locked = !!c?.locked;
+  const setBtn = (btn, name, title) => {
+    btn.replaceChildren(icon(name));
+    btn.title = title;
+  };
+  // 卡片：阅读时「编辑」，编辑时「添加文件」
+  const act = els.list.querySelector('.row.expanded .mode-act');
+  if (act) setBtn(act, reading ? 'pencil' : 'clip', tr(reading ? 'editNote' : 'attachFile'));
+  // 全屏页、右栏：编辑 ⇄ 完成
+  for (const b of [els.noteEdit, els.paneEdit]) setBtn(b, reading ? 'pencil' : 'eye', tr(reading ? 'editNote' : 'doneEdit'));
+  els.noteEdit.disabled = els.paneEdit.disabled = els.noteAttach.disabled = els.paneAttach.disabled = locked;
+  els.noteHint.textContent = els.paneHint.textContent = tr(reading ? 'readHint' : 'noteHint');
+  NoteEditor.bar(els.noteBar, c?.conflict ? 'conflict' : locked ? 'locked' : null, onBarAct);
+  renderOutline();
+}
+
+/** 展开卡片 / 选中任务。focus：'title' | 'note' | 'none'；stamp：在笔记顶部插入「⏸ 时间」并把光标放在其下 */
 async function openCard(scope, t, { focus = 'note', stamp = false } = {}) {
   if (isCardOf(scope, t)) {
-    if (stamp) insertStamp(card);
+    if (stamp) {
+      if (card.locked) return void invoke('focus_note_window', { key: card.key, stamp: true }).catch(() => {});
+      setNoteMode('edit');
+      if (card.mode === 'edit') NoteEditor.insertStamp(els.noteEditor, card);
+    }
     focusCard(focus, stamp);
     return;
   }
   if (cardOpening) return;
   cardOpening = true;
   try {
-    closeCard();
+    closeCard(true);
     await noteQueue; // 等上一张卡片保存完、列表刷新完
     t = findTask(scope, t);
     if (!t) return;
-    // 这篇笔记已在独立窗口打开：切过去，不在这里再开一份
-    if (t.note && (await invoke('focus_note_window', { key: t.note, stamp }).catch(() => false))) return;
-    let md = '';
-    if (t.note && t.has_note) {
+    const split = isSplit();
+    let locked = false;
+    if (t.note) {
+      if (!split) {
+        // 这篇笔记已在独立窗口打开：切过去，不在这里再开一份
+        if (await invoke('focus_note_window', { key: t.note, stamp }).catch(() => false)) {
+          fresh.delete(t.note);
+          return;
+        }
+      } else {
+        // 右栏只读显示，编辑去独立窗口
+        locked = await invoke('note_window_open', { key: t.note }).catch(() => false);
+        if (locked && stamp) invoke('focus_note_window', { key: t.note, stamp: true }).catch(() => {});
+      }
+    }
+    let doc = { content: '', version: '' };
+    if (t.note) {
       try {
-        md = await invoke('read_note', { key: t.note });
+        doc = await invoke('read_note', { key: t.note });
       } catch (e) {
         toast(tErr(e), true);
         return;
       }
     }
-    const ed = els.noteEditor;
-    if (md.trim()) ed.innerHTML = MD.toHtml(md, noteSrc);
-    else ed.replaceChildren(placeholderLine());
-    NoteEditor.decorate(ed, true);
+    const hasText = !!doc.content.trim();
     card = {
       scope,
       id: t.id,
       created: t.created,
       text: t.text,
       key: t.note || null,
+      md: doc.content,
+      version: doc.version,
+      // 有内容先看；空笔记在卡片里直接写，在右栏里给出「写笔记」入口
+      mode: locked ? 'read' : stamp || (!hasText && !split) ? 'edit' : 'read',
       dirty: false,
       touched: false,
+      conflict: false,
+      locked,
       stamp: null,
       orig: null,
       timer: 0,
       full: false,
       titleDraft: null,
     };
-    if (stamp) insertStamp(card);
+    latestOnly = false;
+    fresh.delete(card.key);
+    loadNote(card);
+    if (stamp && card.mode === 'edit') NoteEditor.insertStamp(els.noteEditor, card);
     render();
-    els.list.querySelector('.row.expanded')?.scrollIntoView({ block: 'nearest' });
+    els.list.querySelector('.row.expanded, .row.selected')?.scrollIntoView({ block: 'nearest' });
+    if (split) els.paneScroll.scrollTop = 0;
     focusCard(focus, stamp);
   } finally {
     cardOpening = false;
+    if (!card && isSplit()) render(); // 没能打开：右栏回到空状态
   }
 }
 
 function focusCard(focus, stamp) {
   const ed = els.noteEditor;
   if (focus === 'title') {
-    const input = els.list.querySelector('.row.expanded .title');
-    if (input) {
+    const input = isSplit() ? els.paneTitle : els.list.querySelector('.row.expanded .title');
+    if (input && !input.readOnly) {
       input.focus();
       input.setSelectionRange(input.value.length, input.value.length);
     }
-  } else if (focus === 'note') {
+  } else if (focus === 'note' && card.mode === 'edit') {
     ed.focus();
     placeCaret(stamp && card.stamp ? card.stamp.nextSibling : ed.firstChild || ed);
+  } else if (isSplit()) {
+    els.list.focus({ preventScroll: true });
   }
 }
-
-// 暂停时在顶部插入「⏸ 时间」分隔和一个空行
-const insertStamp = (c) => NoteEditor.insertStamp(els.noteEditor, c);
-const dropEmptyStamp = (c) => NoteEditor.dropEmptyStamp(c);
 
 function scheduleNoteSave(c) {
   clearTimeout(c.timer);
   c.timer = setTimeout(() => saveNote(c, false), 800);
 }
 
-/** 保存笔记；第一次有内容时才申请笔记编号。prune：清理正文不再引用的图片和文件 */
+/**
+ * 保存笔记；第一次有内容时才申请笔记编号。prune：清理正文不再引用的图片和文件。
+ * 带着打开 / 上次保存时的版本：笔记在此之后被 agent 改过就不写入，提示冲突（卡片已收起则两个版本都保留）
+ */
 function saveNote(c, prune) {
   clearTimeout(c.timer);
+  if (c.conflict || c.merged) return noteQueue; // 冲突还没处理 / 已按「都保留」合并：先不保存
   if (!c.dirty && !(prune && c.touched && c.key)) return noteQueue;
-  const md = MD.fromHtml(els.noteEditor);
+  if (c.dirty && card !== c) return noteQueue; // 编辑器已不属于这张卡片，读出来的不是它的内容
+  const md = c.dirty ? MD.fromHtml(els.noteEditor) : c.md;
   c.dirty = false;
+  c.md = md;
   noteQueue = noteQueue.then(async () => {
+    if (c.merged) return; // 排在前面的保存冲突后已合并（用的是最新内容），这次不必再写
     try {
       if (!c.key) {
         if (!md.trim()) return;
         c.key = await invoke('note_key', { scope: c.scope, id: c.id, created: c.created, text: c.text });
       }
-      await invoke('write_note', { key: c.key, content: md, prune });
+      c.version = await invoke('write_note', { key: c.key, content: md, prune, base: c.version ?? null });
     } catch (e) {
+      if (NoteEditor.isConflict(e)) return onConflict(c);
       c.dirty = true;
       toast(`${tr('noteSaveFailed')}：${tErr(e)}`, true);
     }
@@ -903,22 +1078,124 @@ function saveNote(c, prune) {
   return noteQueue;
 }
 
-/** 收起卡片：保存笔记，只把这一行就地换回普通行（不打断正在进行的点击 / 拖动） */
-function closeCard() {
+// 保存时发现冲突：还开着就让用户选怎么处理；已收起就两个版本都保留，不丢任何内容
+async function onConflict(c) {
+  if (card === c) {
+    c.conflict = true;
+    c.dirty = true;
+    if (c.mode !== 'edit') {
+      c.mode = 'edit';
+      NoteEditor.setMode(els.noteBox, 'edit');
+    }
+    syncModeUi();
+    return;
+  }
+  await mergeClosed(c);
+}
+
+/** 卡片已收起时的冲突：对方的版本 + 我最新的内容（c.md）都保留；之后还排着的这张卡片的保存都作废 */
+async function mergeClosed(c) {
+  if (c.merged) return;
+  c.merged = true;
+  try {
+    const theirs = await invoke('read_note', { key: c.key });
+    const content = NoteEditor.mergeBoth(theirs.content, c.md);
+    c.version = await invoke('write_note', { key: c.key, content, prune: true, base: theirs.version });
+    toast(tr('conflictMerged'));
+    await refresh();
+  } catch (e) {
+    toast(tErr(e), true);
+  }
+}
+
+// 收起 / 失去卡片时冲突还没处理：记下编辑器里最新的内容，排队按「都保留」合并
+function mergeOnClose(c) {
+  clearTimeout(c.timer);
+  c.md = MD.fromHtml(els.noteEditor);
+  c.conflict = c.dirty = false;
+  noteQueue = noteQueue.then(() => mergeClosed(c));
+}
+
+/** 提示条上的按钮：处理冲突（diff / theirs / mine / both），或切到打开着这篇笔记的独立窗口（go） */
+function onBarAct(act) {
+  const c = card;
+  if (!c) return;
+  if (act === 'go') return void invoke('focus_note_window', { key: c.key, stamp: false }).catch(() => {});
+  if (!c.conflict) return;
+  const mine = MD.fromHtml(els.noteEditor);
+  noteQueue = noteQueue.then(async () => {
+    try {
+      const theirs = await invoke('read_note', { key: c.key });
+      if (act === 'diff') return NoteEditor.showDiff(theirs.content, mine);
+      const content = act === 'theirs' ? theirs.content : act === 'mine' ? mine : NoteEditor.mergeBoth(theirs.content, mine);
+      c.version = act === 'theirs' ? theirs.version : await invoke('write_note', { key: c.key, content, prune: false, base: theirs.version });
+      c.conflict = false;
+      c.dirty = false;
+      c.md = content;
+      c.stamp = c.orig = null;
+      if (card !== c) return;
+      if (act !== 'mine') {
+        fillEditor(c);
+        els.noteEditor.focus();
+        placeCaret(els.noteEditor, act === 'both');
+      }
+      paintRead(c);
+      toast(tr('conflictResolved'));
+    } catch (e) {
+      toast(NoteEditor.isConflict(e) ? tr('conflictAgain') : tErr(e), true);
+    }
+  });
+}
+
+/** 阅读视图里勾选任务框：直接改写原文那一行并保存 */
+function toggleTaskBox(line, on, input) {
+  const c = card;
+  const md = c && !c.locked && !c.conflict && c.key ? MD.toggleTask(c.md, line, on) : null;
+  if (md == null) {
+    input.checked = !on;
+    return;
+  }
+  input.closest('li')?.classList.toggle('checked', on);
+  noteQueue = noteQueue.then(async () => {
+    try {
+      c.version = await invoke('write_note', { key: c.key, content: md, prune: false, base: c.version });
+      c.md = md;
+      c.touched = true;
+      if (card === c && !c.dirty) fillEditor(c);
+    } catch (e) {
+      input.checked = !on;
+      input.closest('li')?.classList.toggle('checked', !on);
+      if (!NoteEditor.isConflict(e)) return void toast(tErr(e), true);
+      await reloadCardNote(c, true);
+      toast(tr('conflictReloaded'));
+    }
+  });
+}
+
+/** 收起卡片（左右模式下即取消选中）：保存笔记。简单模式下只把这一行就地换回普通行（不打断正在进行的点击 / 拖动）。
+ *  quiet：紧接着要打开另一张，右栏先不重画 */
+function closeCard(quiet = false) {
   const c = card;
   if (!c) return;
   commitTitle();
-  dropEmptyStamp(c);
-  saveNote(c, true);
+  if (c.mode === 'edit') NoteEditor.dropEmptyStamp(c);
+  if (c.conflict) mergeOnClose(c); // 收起时冲突还没处理：两个版本都保留
+  else saveNote(c, true);
   card = null;
   if (c.full) hideFull();
   els.noteEditor.replaceChildren();
-  noteFullHost.appendChild(els.noteEditor);
-  const row = els.list.querySelector('.row.expanded');
-  const t = findTask(c.scope, c);
-  if (row && t) row.replaceWith(c.scope === 'todo' ? renderTask(t) : renderDone(t));
-  else if (row) render();
-  // 刷新以更新「有笔记」小标记
+  els.noteRead.replaceChildren();
+  NoteEditor.bar(els.noteBar, null);
+  noteFullHost.appendChild(els.noteBox);
+  if (isSplit()) {
+    if (!quiet) render();
+  } else {
+    const row = els.list.querySelector('.row.expanded');
+    const t = findTask(c.scope, c);
+    if (row && t) row.replaceWith(c.scope === 'todo' ? renderTask(t) : renderDone(t));
+    else if (row) render();
+  }
+  // 刷新以更新「有笔记」小标记和摘要
   if (c.touched) noteQueue = noteQueue.then(refresh).catch(() => {});
 }
 
@@ -926,26 +1203,57 @@ function closeCardOf(scope, t) {
   if (isCardOf(scope, t)) closeCard();
 }
 
-/** 在独立窗口打开当前卡片的笔记（可调大小，适合长代码、截图）；主窗口里的卡片随即收起 */
+async function openNoteWindow(key, title) {
+  let size = null;
+  try {
+    size = JSON.parse(localStorage.getItem(NOTE_WIN_KEY));
+  } catch {}
+  await invoke('open_note_window', { key, title, width: size?.w || 760, height: size?.h || 640 });
+}
+
+/** 在独立窗口打开当前卡片的笔记（可调大小，适合长代码、截图）。
+ *  简单模式下卡片随即收起；左右模式下右栏保持选中，改为只读，编辑去独立窗口 */
 function popOutCard() {
   const c = card;
   if (!c) return;
-  closeCard();
+  if (c.conflict) return void toast(tr('conflictFirst'), true);
+  const split = isSplit();
+  if (split) {
+    commitTitle();
+    if (c.mode === 'edit') NoteEditor.dropEmptyStamp(c);
+    saveNote(c, true);
+  } else {
+    closeCard();
+  }
+  fresh.delete(c.key);
   // 整个过程排进 noteQueue：窗口建好、列表拿到笔记编号之前，openCard 会等着，
   // 不会在主窗口再展开同一篇；新窗口读到的也是卡片最后一次保存的内容
   noteQueue = noteQueue.then(async () => {
     try {
       c.key = c.key || (await invoke('note_key', { scope: c.scope, id: c.id, created: c.created, text: c.text }));
-      let size = null;
-      try {
-        size = JSON.parse(localStorage.getItem(NOTE_WIN_KEY));
-      } catch {}
-      await invoke('open_note_window', { key: c.key, title: c.text, width: size?.w || 760, height: size?.h || 640 });
+      await openNoteWindow(c.key, c.text);
+      if (split && card === c) {
+        c.locked = true;
+        c.mode = 'read';
+        NoteEditor.setMode(els.noteBox, 'read');
+        paintRead(c);
+      }
     } catch (e) {
       toast(tErr(e), true);
     }
     await refresh().catch(() => {});
   });
+}
+
+// 简单模式下单击笔记标记：不展开，直接在独立窗口打开
+function popOutTask(t) {
+  if (!t.note) return;
+  if (card && card.key === t.note) return popOutCard();
+  fresh.delete(t.note);
+  noteQueue = noteQueue
+    .then(() => openNoteWindow(t.note, t.text))
+    .catch((e) => toast(tErr(e), true))
+    .then(() => render());
 }
 
 /* 全屏：长笔记、看图时用；返回后仍是展开的卡片 */
@@ -962,11 +1270,13 @@ function setCardFull(on) {
     els.note.classList.remove('closing');
     els.note.hidden = false;
     mountEditor(null);
+    if (card.mode === 'read') return paintRead(card);
     els.noteEditor.focus();
     if (keep?.range) getSelection().setBaseAndExtent(...keep.range);
   } else {
     hideFull();
     mountEditor(keep?.range ? keep : null);
+    if (card.mode === 'read') paintRead(card);
   }
 }
 
@@ -981,10 +1291,10 @@ function hideFull() {
 // 暂停：展开卡片记一笔（不写就点别处，什么都不留下）；继续有笔记的任务：展开给你看
 function autoOpenCard(t, from, to) {
   if (!settings.auto_note) return;
-  const fresh = findTask('todo', t);
-  if (!fresh || statusOf(fresh) !== to) return; // 操作失败
-  if (to === 'paused') openCard('todo', fresh, { stamp: true });
-  else if (from === 'paused' && fresh.has_note) openCard('todo', fresh, { focus: 'none' });
+  const cur = findTask('todo', t);
+  if (!cur || statusOf(cur) !== to) return; // 操作失败
+  if (to === 'paused') openCard('todo', cur, { stamp: true });
+  else if (from === 'paused' && cur.has_note) openCard('todo', cur, { focus: 'none' });
 }
 
 // 列表刷新后核对卡片对应的任务（行号可能已变）；找不到、或已不在当前筛选里就收起
@@ -993,7 +1303,8 @@ function reconcileCard() {
   const t = findTask(card.scope, card);
   if (!t || (state.filter && !t.projects.includes(state.filter))) {
     const c = card;
-    saveNote(c, true);
+    if (c.conflict) mergeOnClose(c);
+    else saveNote(c, true);
     card = null;
     if (c.full) hideFull();
     return;
@@ -1011,7 +1322,317 @@ async function ensureCardKey(c) {
   return c.key;
 }
 
-/* ---------- agent 通过 MCP 改了数据：刷新列表，重新载入展开中的笔记 ---------- */
+/* ---------- 右栏（左右模式） ---------- */
+
+function renderPane() {
+  if (!isSplit()) return;
+  const t = card && findTask(card.scope, card);
+  els.pane.classList.toggle('empty', !t);
+  els.paneEmpty.hidden = !!t;
+  if (!t) {
+    els.paneEmpty.replaceChildren(emptyEl('notes', tr('paneEmpty')));
+    els.paneOutline.hidden = true;
+    return;
+  }
+  if (document.activeElement !== els.paneTitle) els.paneTitle.value = card.titleDraft ?? t.text;
+  els.paneTitle.readOnly = card.scope !== 'todo';
+  els.paneTitle.title = card.scope === 'todo' ? tr('clickEditTitle') : '';
+  els.paneMeta.replaceChildren(metaEl(t, card.scope === 'done'));
+  syncModeUi();
+}
+
+/* 大纲：右栏阅读时，列出标题和分隔（点击跳过去）、「只看最新一段」、笔记里的附件 */
+
+const OUTLINE_KEY = 'tinytd.outline';
+let outlineOn = localStorage.getItem(OUTLINE_KEY) !== '0';
+let latestOnly = false;
+const stampTime = (h) => /\d{4}-\d{2}-\d{2} \d{2}:\d{2}/.exec(h.textContent)?.[0] || '';
+
+// 只看最新一段：时间最晚的那个分隔，到下一个分隔为止
+function applyLatest() {
+  const read = els.noteRead;
+  const kids = [...read.children];
+  kids.forEach((n) => n.classList.remove('latest'));
+  const stamps = kids.filter((n) => n.classList.contains('stamp') && stampTime(n));
+  const on = latestOnly && isSplit() && card?.mode === 'read' && stamps.length >= 2;
+  read.classList.toggle('only-latest', on);
+  if (!on) return;
+  const top = stamps.reduce((a, b) => (stampTime(b) > stampTime(a) ? b : a));
+  for (let n = top; n && (n === top || !n.classList.contains('stamp')); n = n.nextElementSibling) n.classList.add('latest');
+}
+
+function renderOutline() {
+  const box = els.paneOutline;
+  els.paneOutlineBtn.classList.toggle('on', outlineOn);
+  applyLatest();
+  const read = els.noteRead;
+  const show = isSplit() && !!card && !card.full && outlineOn && card.mode === 'read';
+  const heads = show ? [...read.children].filter((n) => /^H[1-6]$/.test(n.nodeName)) : [];
+  const files = show ? [...read.querySelectorAll('.att, img')] : [];
+  box.hidden = !heads.length && !files.length;
+  if (box.hidden) return void box.replaceChildren();
+  const parts = [];
+  const cap = (text) => {
+    const h = document.createElement('div');
+    h.className = 'outline-cap';
+    h.textContent = text;
+    parts.push(h);
+  };
+  const item = (cls, text, onClick) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = `outline-item ${cls}`;
+    b.textContent = text;
+    b.title = text;
+    b.addEventListener('click', onClick);
+    parts.push(b);
+    return b;
+  };
+  if (heads.length) {
+    cap(tr('outline'));
+    for (const h of heads) {
+      const cls = h.classList.contains('stamp') ? 'stamp' : `lv${h.nodeName[1]}`;
+      item(cls, h.textContent.trim() || '…', () => {
+        if (latestOnly && !h.classList.contains('latest')) {
+          latestOnly = false;
+          renderOutline();
+        }
+        h.scrollIntoView({ block: 'start', behavior: 'smooth' });
+      });
+    }
+    if (read.querySelectorAll(':scope > .stamp').length >= 2) {
+      item('toggle', tr(latestOnly ? 'outlineAll' : 'outlineLatest'), () => {
+        latestOnly = !latestOnly;
+        renderOutline();
+        els.paneScroll.scrollTop = 0;
+      });
+    }
+  }
+  if (files.length) {
+    cap(`${tr('outlineFiles')} · ${files.length}`);
+    const imgs = files.filter((n) => n.nodeName === 'IMG');
+    for (const f of files) {
+      const img = f.nodeName === 'IMG';
+      const name = img ? (f.dataset.src || '').split('/').pop() : f.textContent;
+      const b = item('file', name, () => (img ? NoteEditor.viewImages(imgs, imgs.indexOf(f)) : NoteEditor.openChip(f, toast)));
+      const ext = document.createElement('span');
+      ext.className = 'outline-ext';
+      ext.textContent = (img ? name.split('.').pop() : f.dataset.ext) || 'file';
+      b.prepend(ext);
+    }
+  }
+  box.replaceChildren(...parts);
+}
+
+/* ---------- 简单模式：悬停笔记标记预览开头 ---------- */
+
+let peekTimer = 0;
+const peekEl = document.createElement('div');
+peekEl.className = 'note-peek doc-view note-read';
+peekEl.hidden = true;
+document.body.appendChild(peekEl);
+
+async function showPeek(mark, t) {
+  if (!t.note || isSplit() || !mark.isConnected) return;
+  let doc;
+  try {
+    doc = await invoke('read_note', { key: t.note });
+  } catch {
+    return;
+  }
+  if (!mark.matches(':hover') || !doc.content.trim()) return;
+  peekEl.innerHTML = MD.render(doc.content.split('\n').slice(0, 40).join('\n'), noteSrc);
+  peekEl.querySelectorAll('input').forEach((n) => (n.disabled = true));
+  const r = (mark.closest('.row') || mark).getBoundingClientRect();
+  const w = Math.min(360, innerWidth - 24);
+  peekEl.style.width = `${w}px`;
+  peekEl.style.left = `${Math.max(12, Math.min(r.right - w, innerWidth - w - 12))}px`;
+  peekEl.hidden = false;
+  const h = peekEl.offsetHeight;
+  const below = r.bottom + 4;
+  peekEl.style.top = `${below + h <= innerHeight - 8 ? below : Math.max(8, r.top - 4 - h)}px`;
+}
+
+function hidePeek() {
+  clearTimeout(peekTimer);
+  peekEl.hidden = true;
+}
+els.list.addEventListener('scroll', hidePeek);
+
+/* ---------- 窗口模式：简单 ⇄ 左右 ---------- */
+
+// 每种模式各自记住窗口大小；没记过时用默认值
+const LAYOUTS = {
+  simple: { w: 380, h: 660, minW: 340, minH: 520 },
+  split: { w: 1080, h: 720, minW: 720, minH: 480 },
+};
+const SIZE_KEY = 'tinytd.size.';
+const SIDE_KEY = 'tinytd.sideW';
+
+function applyLayout() {
+  const split = isSplit();
+  document.documentElement.classList.toggle('split', split);
+  els.pane.hidden = els.splitHandle.hidden = !split;
+  els.layoutBtn.replaceChildren(icon('split'));
+  els.layoutBtn.classList.toggle('on', split);
+  els.layoutBtn.title = tr(split ? 'layoutSimple' : 'layoutSplit');
+  if (!split) els.paneOutline.hidden = true;
+}
+
+const maximized = () => innerWidth >= screen.availWidth - 16;
+
+function rememberSize() {
+  if (maximized()) return;
+  try {
+    localStorage.setItem(SIZE_KEY + settings.layout, JSON.stringify({ w: innerWidth, h: innerHeight }));
+  } catch {}
+}
+
+function resizeFor(mode) {
+  const L = LAYOUTS[mode];
+  let size = null;
+  try {
+    size = JSON.parse(localStorage.getItem(SIZE_KEY + mode));
+  } catch {}
+  const args = { width: size?.w || L.w, height: size?.h || Math.max(innerHeight, L.minH), minWidth: L.minW, minHeight: L.minH };
+  return invoke('resize_main', args).catch((e) => toast(tErr(e), true));
+}
+
+/** 切换窗口模式：保存手头的笔记；编辑中的笔记跟着过去，简单模式下只读的直接收起回到列表 */
+function setLayout(mode) {
+  if (settings.layout === mode) return;
+  rememberSize();
+  hidePeek();
+  const c = card;
+  if (c) {
+    commitTitle();
+    if (c.full) {
+      c.full = false;
+      hideFull();
+    }
+    if (mode === 'simple' && (c.mode === 'read' || c.locked)) closeCard();
+    else if (c.dirty) saveNote(c, false);
+  }
+  settings.layout = mode;
+  applyLayout();
+  if (card) {
+    paintRead(card);
+    NoteEditor.decorate(els.noteEditor, foldNote(card));
+  }
+  render();
+  els.list.querySelector('.row.expanded, .row.selected')?.scrollIntoView({ block: 'nearest' });
+  if (card?.mode === 'edit') els.noteEditor.focus();
+  resizeFor(mode);
+  saveSettings({ layout: mode });
+}
+
+let sizeTimer = 0;
+window.addEventListener('resize', () => {
+  hidePeek();
+  clearTimeout(sizeTimer);
+  sizeTimer = setTimeout(rememberSize, 400);
+  if (isSplit()) setSideW(sideW);
+});
+
+// 左右模式中间的分隔条：拖动调整列表宽度，双击恢复默认
+let sideW = Number(localStorage.getItem(SIDE_KEY)) || 380;
+function setSideW(px) {
+  const w = Math.round(Math.min(Math.max(px, 300), Math.max(300, innerWidth - 400)));
+  document.documentElement.style.setProperty('--side-w', `${w}px`);
+  return w;
+}
+setSideW(sideW);
+els.splitHandle.addEventListener('pointerdown', (e) => {
+  if (e.button !== 0) return;
+  e.preventDefault();
+  els.splitHandle.setPointerCapture(e.pointerId);
+  els.splitHandle.classList.add('dragging');
+  const move = (ev) => (sideW = setSideW(ev.clientX));
+  const up = () => {
+    els.splitHandle.classList.remove('dragging');
+    els.splitHandle.removeEventListener('pointermove', move);
+    els.splitHandle.removeEventListener('pointerup', up);
+    try {
+      localStorage.setItem(SIDE_KEY, sideW);
+    } catch {}
+  };
+  els.splitHandle.addEventListener('pointermove', move);
+  els.splitHandle.addEventListener('pointerup', up);
+});
+els.splitHandle.addEventListener('dblclick', () => {
+  sideW = setSideW(380);
+  localStorage.removeItem(SIDE_KEY);
+});
+els.layoutBtn.addEventListener('click', () => setLayout(isSplit() ? 'simple' : 'split'));
+
+/* 左右模式的键盘：↑/↓ 换任务，Enter / E 编辑，Esc 回到阅读 */
+function moveSelection(delta) {
+  if (cardOpening) return;
+  const rows = [...els.list.querySelectorAll('.row')];
+  if (!rows.length) return;
+  const cur = rows.findIndex((r) => r.classList.contains('selected'));
+  const next = rows[cur < 0 ? (delta > 0 ? 0 : rows.length - 1) : Math.min(rows.length - 1, Math.max(0, cur + delta))];
+  if (!next || next.classList.contains('selected')) return;
+  const t = (state.tab === 'todo' ? state.tasks : state.done)[+next.dataset.id];
+  if (t) openCard(state.tab, t, { focus: 'none' });
+}
+
+window.addEventListener('keydown', (e) => {
+  if (recording || !els.settings.hidden) return;
+  if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.code === 'Backslash') {
+    e.preventDefault();
+    return void setLayout(isSplit() ? 'simple' : 'split');
+  }
+  if (e.ctrlKey || e.altKey || e.metaKey || e.isComposing) return;
+  if (e.target.closest?.('input, textarea, select, [contenteditable="true"]')) return;
+  if (isSplit() && !card?.full && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+    e.preventDefault();
+    moveSelection(e.key === 'ArrowDown' ? 1 : -1);
+  } else if (card?.mode === 'read' && (e.key === 'e' || e.key === 'E' || (e.key === 'Enter' && (isSplit() || card.full)))) {
+    e.preventDefault();
+    setNoteMode('edit');
+  }
+});
+
+els.paneTitle.addEventListener('input', () => card && (card.titleDraft = els.paneTitle.value));
+els.paneTitle.addEventListener('keydown', (e) => {
+  e.stopPropagation();
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    commitTitle();
+    noteFromTitle();
+  } else if (e.key === 'Escape') {
+    e.preventDefault();
+    if (card) {
+      card.titleDraft = null;
+      els.paneTitle.value = card.text;
+    }
+    els.list.focus({ preventScroll: true });
+  }
+});
+els.paneTitle.addEventListener('blur', () => commitTitle());
+
+/* ---------- tinytd://task/<id> 链接：定位到任务并打开它的笔记 ---------- */
+
+async function openTaskByUid(uid) {
+  const find = () => {
+    const t = state.tasks.find((x) => x.uid === uid);
+    if (t) return ['todo', t];
+    const d = state.done.find((x) => x.uid === uid);
+    return d ? ['done', d] : null;
+  };
+  await noteQueue;
+  await refresh().catch(() => {});
+  const hit = find();
+  if (!hit) return void toast(tr('taskNotFound', uid), true);
+  const [scope, t] = hit;
+  if (state.filter && !t.projects.includes(state.filter)) setFilter('');
+  if (state.tab !== scope) setTab(scope);
+  await openCard(scope, t, { focus: 'none' });
+  els.list.querySelector('.row.expanded, .row.selected')?.scrollIntoView({ block: 'nearest' });
+}
+
+/* ---------- agent 通过 MCP 改了数据：刷新列表，重新载入打开着的笔记 ---------- */
 
 let extPending = null; // { notes, deleted }：攒着还没刷新的改动
 let extTimer = 0;
@@ -1021,12 +1642,15 @@ const extBusy = () => dragFrom >= 0 || !!state.confirmKey || cardOpening || !!el
 
 function onExternalChange(fx) {
   const p = (extPending ||= { notes: new Set(), deleted: new Set() });
-  fx.notes.forEach((k) => p.notes.add(k));
+  fx.notes.forEach((k) => {
+    p.notes.add(k);
+    if (card?.key !== k) fresh.add(k); // 正在看的这篇会直接重新载入，不算没看过
+  });
   fx.deleted.forEach((k) => p.deleted.add(k));
   // 任务连同笔记被删了：卡片里的笔记不再保存
   if (card?.key && p.deleted.has(card.key)) {
     clearTimeout(card.timer);
-    card.dirty = card.touched = false;
+    card.dirty = card.touched = card.conflict = false;
   }
   flushExternal();
 }
@@ -1046,19 +1670,23 @@ function flushExternal() {
     .catch(() => {});
 }
 
-/** 卡片里的笔记被 agent 改写：没有未保存的编辑就载入新内容，否则保留正在编辑的 */
-async function reloadCardNote(c) {
-  if (c.dirty) return toast(tr('noteChangedKeep'));
-  const md = await invoke('read_note', { key: c.key });
-  if (card !== c || c.dirty) return;
-  const ed = els.noteEditor;
-  const focused = ed.contains(document.activeElement);
+/** 打开着的笔记被别处改写：没有未保存的编辑就载入新内容；有的话立即保存，对不上会提示冲突。
+ *  quiet：不提示（独立窗口里保存的） */
+async function reloadCardNote(c, quiet = false) {
+  if (c.conflict) return;
+  if (c.dirty) return void saveNote(c, false); // 不等它：可能正在 noteQueue 里执行
+  const doc = await invoke('read_note', { key: c.key });
+  if (card !== c || c.dirty || c.conflict) return;
+  fresh.delete(c.key);
+  if (doc.version === c.version) return;
+  const focused = els.noteEditor.contains(document.activeElement);
+  c.md = doc.content;
+  c.version = doc.version;
   c.stamp = c.orig = null;
-  if (md.trim()) ed.innerHTML = MD.toHtml(md, noteSrc);
-  else ed.replaceChildren(placeholderLine());
-  NoteEditor.decorate(ed, true);
-  if (focused) placeCaret(ed, true);
-  toast(tr('noteUpdated'));
+  fillEditor(c);
+  paintRead(c);
+  if (focused) placeCaret(els.noteEditor, true);
+  if (!quiet) toast(tr('noteUpdated'));
 }
 
 (() => {
@@ -1066,34 +1694,74 @@ async function reloadCardNote(c) {
     session: () => card,
     ensureKey: ensureCardKey,
     changed: () => {
+      if (!card) return;
       card.dirty = card.touched = true;
       scheduleNoteSave(card);
     },
     toast,
     fold: true,
   });
-  pickNoteFiles = noteEd.pickFiles;
-  els.noteAttach.addEventListener('mousedown', (e) => e.preventDefault());
-  els.noteAttach.addEventListener('click', pickNoteFiles);
+  // 阅读时点「添加文件」：先进入编辑，文件插在末尾
+  pickNoteFiles = () => {
+    if (!card || card.locked) return;
+    if (card.mode !== 'edit') {
+      setNoteMode('edit');
+      placeCaret(els.noteEditor, true);
+    }
+    noteEd.pickFiles();
+  };
+  NoteEditor.reader(els.noteRead, {
+    toast,
+    toggle: toggleTaskBox,
+    edit: (line) => setNoteMode('edit', { line }),
+  });
+  const toggleMode = () => card && setNoteMode(card.mode === 'read' ? 'edit' : 'read');
+  for (const b of [els.noteAttach, els.paneAttach, els.noteEdit, els.paneEdit]) {
+    b.addEventListener('mousedown', (e) => e.preventDefault()); // 不抢走笔记里的光标
+  }
+  els.noteAttach.addEventListener('click', () => pickNoteFiles());
+  els.paneAttach.addEventListener('click', () => pickNoteFiles());
+  els.noteEdit.addEventListener('click', toggleMode);
+  els.paneEdit.addEventListener('click', toggleMode);
   els.noteClose.addEventListener('click', () => setCardFull(false));
   els.notePop.addEventListener('click', popOutCard);
-  // 点卡片以外的地方收起（捕获阶段先收起，再让这次点击照常生效）；
+  els.panePop.addEventListener('click', popOutCard);
+  els.paneOutlineBtn.replaceChildren(icon('outline'));
+  els.paneAttach.replaceChildren(icon('clip'));
+  els.panePop.replaceChildren(icon('popout'));
+  els.paneOutlineBtn.addEventListener('click', () => {
+    outlineOn = !outlineOn;
+    try {
+      localStorage.setItem(OUTLINE_KEY, outlineOn ? '1' : '0');
+    } catch {}
+    renderOutline();
+  });
+  // 右栏编辑时点正文下方空白处：光标放到末尾
+  els.paneScroll.addEventListener('mousedown', (e) => {
+    if (card?.mode !== 'edit' || e.target.closest('#note-box, .pane-head')) return;
+    e.preventDefault();
+    els.noteEditor.focus();
+    placeCaret(els.noteEditor, true);
+  });
+  // 简单模式：点卡片以外的地方收起（捕获阶段先收起，再让这次点击照常生效）；
   // 卡片附属的浮层（提示、代码块工具条、看图）标了 keep-card，不算「以外」
   document.addEventListener(
     'click',
     (e) => {
-      if (!card || card.full) return;
+      if (!card || card.full || isSplit()) return;
       const row = els.list.querySelector('.row.expanded');
       if (e.composedPath().some((n) => n === row || n === els.toast || n.classList?.contains('keep-card'))) return;
       closeCard();
     },
     true,
   );
+  // Esc：全屏时退出全屏；简单模式下收起卡片；左右模式下从编辑回到阅读
   window.addEventListener('keydown', (e) => {
-    if (e.key !== 'Escape' || !card || recording) return;
+    if (e.key !== 'Escape' || !card || recording || !els.settings.hidden) return;
     e.preventDefault();
     if (card.full) setCardFull(false);
-    else closeCard();
+    else if (!isSplit()) closeCard();
+    else if (card.mode === 'edit') setNoteMode('read');
   });
   // 窗口被收起 / 切走时立即保存
   window.addEventListener('blur', () => card && saveNote(card, false));
@@ -1104,7 +1772,7 @@ async function reloadCardNote(c) {
 
 /* ---------- 设置 ---------- */
 
-const DEFAULT_SETTINGS = { close_action: 'minimize', theme: 'auto', lang: 'zh', font: '', font_size: 13, hotkey: 'Ctrl+K', auto_note: true };
+const DEFAULT_SETTINGS = { close_action: 'minimize', theme: 'auto', lang: 'zh', font: '', font_size: 13, hotkey: 'Ctrl+K', auto_note: true, layout: 'simple' };
 const FONT_PRESETS = [
   ['微软雅黑', '"Microsoft YaHei UI", "Microsoft YaHei"'],
   ['Segoe UI', '"Segoe UI"'],
@@ -1180,6 +1848,7 @@ function applySettings() {
   rebuildFontOptions();
   applyTheme();
   applyFont();
+  applyLayout();
   syncSettingsForm();
   resetClear();
   render();
@@ -1418,6 +2087,7 @@ if (!invoke) {
     .then((s) => {
       settings = { ...DEFAULT_SETTINGS, ...s };
       applySettings();
+      if (isSplit()) resizeFor('split');
     })
     .catch(() => {});
   invoke('data_dir')
@@ -1429,22 +2099,43 @@ if (!invoke) {
       .then((v) => ($('about').textContent = `tinyTD v${v}`))
       .catch(() => {});
   }
-  refresh().catch((e) => toast(tErr(e), true));
-  // 独立笔记窗口保存后：刷新列表里的「有笔记」标记
-  window.__TAURI__?.event?.listen('note-saved', () => {
-    noteQueue = noteQueue.then(refresh).catch(() => {});
+  refresh()
+    .then(() => invoke('take_open_task'))
+    .then((uid) => uid && openTaskByUid(uid))
+    .catch((e) => toast(tErr(e), true));
+  const listen = window.__TAURI__?.event?.listen;
+  // 独立笔记窗口保存后：刷新列表里的「有笔记」标记；右栏正在只读显示这篇时跟着更新
+  listen('note-saved', (e) => {
+    const { key, changed } = e.payload || {};
+    if (changed) noteQueue = noteQueue.then(refresh).catch(() => {});
+    if (card?.locked && card.key === key) noteQueue = noteQueue.then(() => reloadCardNote(card, true)).catch(() => {});
+  });
+  // 独立笔记窗口看过 agent 的修改
+  listen('note-seen', (e) => fresh.delete(e.payload) && render());
+  // 独立笔记窗口关了：右栏里这篇笔记恢复可编辑
+  listen('note-window-closed', (e) => {
+    const c = card;
+    if (!c || c.key !== e.payload || !c.locked) return;
+    c.locked = false;
+    syncModeUi();
+    noteQueue = noteQueue.then(() => reloadCardNote(c, true)).catch(() => {});
   });
   // agent 通过 MCP 改了任务 / 笔记
-  window.__TAURI__?.event?.listen('data-changed', (e) => onExternalChange(e.payload));
+  listen('data-changed', (e) => onExternalChange(e.payload));
+  // 点了 tinytd://task/<id> 链接
+  listen('open-task', (e) => openTaskByUid(e.payload));
   // 进行中时长每 30 秒刷新一次，只改文字，不打断编辑/拖拽
   setInterval(() => {
-    for (const tag of els.list.querySelectorAll('.doing-tag')) {
+    for (const tag of document.querySelectorAll('.doing-tag')) {
       tag.textContent = doingLabel(tag.dataset.started, Number(tag.dataset.spent));
     }
   }, 30000);
   els.add.focus();
-  // 通过托盘/热键唤起窗口时，直接聚焦输入框
+  // 通过托盘/热键唤起窗口时：在写笔记就回到笔记，左右模式下回到列表，否则聚焦输入框
   window.addEventListener('focus', () => {
-    if (document.activeElement === document.body) (card ? els.noteEditor : els.add).focus();
+    if (document.activeElement !== document.body) return;
+    if (card?.mode === 'edit') els.noteEditor.focus();
+    else if (card && isSplit()) els.list.focus({ preventScroll: true });
+    else els.add.focus();
   });
 }

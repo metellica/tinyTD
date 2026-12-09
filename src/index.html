@@ -7,13 +7,15 @@
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
-  <div id="app">
+  <div id="app" class="main-app">
+    <div id="side" class="side">
     <header>
       <div class="tabs" role="tablist">
         <button id="tab-todo" class="tab active" role="tab"><span data-i18n="tabTodo"></span><span id="count-todo" class="count">0</span></button>
         <button id="tab-done" class="tab" role="tab"><span data-i18n="tabDone"></span><span id="count-done" class="count">0</span></button>
       </div>
       <button id="btn-clear" class="icon-btn" data-i18n-title="clearTitle" hidden></button>
+      <button id="btn-layout" class="icon-btn"></button>
       <button id="btn-settings" class="icon-btn" data-i18n-title="settings">
         <svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h0a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h0a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v0a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
       </button>
@@ -32,6 +34,33 @@
       <span id="stats"></span>
       <button id="btn-dir" class="icon-btn" data-i18n-title="openDirTitle"><svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7.5A1.5 1.5 0 0 1 4.5 6H9l2 2h8.5A1.5 1.5 0 0 1 21 9.5v8A1.5 1.5 0 0 1 19.5 19h-15A1.5 1.5 0 0 1 3 17.5z"/></svg><span data-i18n="dataFile"></span></button>
     </footer>
+    </div>
+
+    <div id="split-handle" class="split-handle" data-i18n-title="splitHandle" hidden></div>
+
+    <!-- 左右模式的右栏：选中任务的笔记，样式与独立笔记窗口一致 -->
+    <section id="pane" class="pane note-page" hidden>
+      <div class="pane-main">
+        <main id="pane-scroll" class="note-scroll">
+          <div class="note-doc">
+            <div class="pane-head">
+              <input id="pane-title" class="pane-title" maxlength="300" spellcheck="false" autocomplete="off" />
+              <div id="pane-meta" class="meta pane-meta"></div>
+            </div>
+            <div id="pane-host"></div>
+          </div>
+        </main>
+        <aside id="pane-outline" class="pane-outline" hidden></aside>
+      </div>
+      <div class="note-hint note-foot">
+        <span id="pane-hint"></span>
+        <button id="btn-pane-edit" class="icon-btn"></button>
+        <button id="btn-pane-outline" class="icon-btn" data-i18n-title="outline"></button>
+        <button id="btn-pane-attach" class="icon-btn" data-i18n-title="attachFile"></button>
+        <button id="btn-pane-pop" class="icon-btn" data-i18n-title="popout"></button>
+      </div>
+      <div id="pane-empty" class="pane-empty" hidden></div>
+    </section>
   </div>
 
   <div id="settings" class="sheet" role="dialog" aria-modal="true" hidden>
@@ -219,6 +248,7 @@
         <h2 id="note-title"></h2>
         <div id="note-meta" class="note-meta"></div>
       </div>
+      <button id="btn-note-edit" class="icon-btn"></button>
       <button id="btn-note-attach" class="icon-btn" data-i18n-title="attachFile">
         <svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11.5l-7.8 7.8a5 5 0 0 1-7.1-7.1l8.5-8.5a3.3 3.3 0 0 1 4.7 4.7l-8.5 8.5a1.7 1.7 0 0 1-2.4-2.4l7.8-7.8"/></svg>
       </button>
@@ -227,9 +257,13 @@
       </button>
     </div>
     <div class="sheet-body note-body">
-      <div id="note-editor" contenteditable="true" spellcheck="false"></div>
+      <div id="note-box" class="note-box">
+        <div id="note-bar" class="note-bar" hidden></div>
+        <div id="note-read" class="doc-view note-read"></div>
+        <div id="note-editor" contenteditable="true" spellcheck="false"></div>
+      </div>
     </div>
-    <div class="note-hint" data-i18n="noteHint"></div>
+    <div id="note-hint" class="note-hint"></div>
   </div>
   <div id="toast" hidden></div>
   <script src="i18n.js"></script>

@@ -28,6 +28,10 @@ const MCP_FILE_MAX: usize = 20 * 1024 * 1024;
 const MCP_IMAGE_MAX: u64 = 5 * 1024 * 1024;
 /// 支持的协议版本，第一个为首选
 const PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+/// write_note 带的 base_version 与笔记当前版本对不上
+const NOTE_CHANGED: &str = "The note changed since you read it (probably edited by the user). \
+Call read_note again, merge your changes into the current content and retry with the new version; \
+or use append_note to just add to it.";
 
 const INSTRUCTIONS: &str = "tinyTD is the user's personal to-do list (plain todo.txt files). \
 Call list_tasks first: every task has a short `id` (6 hex chars, e.g. `a3f9c2`) that you pass to the other tools. \
@@ -38,7 +42,11 @@ Status is `todo`, `doing` (timer running) or `paused`; completed tasks are in th
 Notes are Markdown. Keep task text short, one line. \
 Files and images are stored with a note and linked where they belong in the text: `[original name](<key>/<file>)` \
 or `![](<key>/<file>)`. Keep those links when you rewrite a note with write_note, otherwise the files are deleted. \
-Use attach_file to add a file (text or base64) and read_note_file to read one listed in read_note's `files`.";
+To add to a note, prefer append_note (it adds a dated section at the end and never overwrites the user's edits); \
+when you do rewrite it with write_note, pass the `version` you got from read_note as `base_version`, \
+so the write fails instead of overwriting changes the user made in the meantime. \
+Use attach_file to add a file (text or base64) and read_note_file to read one listed in read_note's `files`. \
+When you mention a task to the user, you can link it as tinytd://task/<id>: clicking the link opens the task in tinyTD.";
 
 // ---------- 配置 ----------
 
@@ -488,6 +496,7 @@ const TOOL_NAMES: &[&str] = &[
     "move_task",
     "read_note",
     "write_note",
+    "append_note",
     "attach_file",
     "read_note_file",
 ];
@@ -567,16 +576,31 @@ fn tool_defs() -> Value {
         {
             "name": "read_note",
             "title": "Read note",
-            "description": "Read the Markdown note of a to-do or completed task (empty if none), plus the files stored with it (`files`: file paths and sizes in bytes, as linked in the note).",
+            "description": "Read the Markdown note of a to-do or completed task (empty if none), plus the files stored with it (`files`: file paths and sizes in bytes, as linked in the note) and its `version` (pass it to write_note as base_version).",
             "inputSchema": obj(json!({ "id": id }), &["id"]),
             "annotations": write(true, false)
         },
         {
             "name": "write_note",
             "title": "Write note",
-            "description": "Replace the whole Markdown note of a task (read it first to keep existing content). Supports headings, lists, bold, italic, strikethrough, code, links, images `![](<key>/<file>)` and file links `[name](<key>/<file>)`; keep the existing file and image links where they are, files no longer linked are deleted. Empty content deletes the note.",
-            "inputSchema": obj(json!({ "id": id, "content": { "type": "string" } }), &["id", "content"]),
+            "description": "Replace the whole Markdown note of a task (read it first to keep existing content; to just add something, use append_note). Supports headings, nested lists, task lists `- [ ]`, tables, quotes, bold, italic, strikethrough, code, links, images `![](<key>/<file>)` and file links `[name](<key>/<file>)`; keep the existing file and image links where they are, files no longer linked are deleted. Empty content deletes the note. Pass base_version (from read_note) to fail instead of overwriting changes made since you read it.",
+            "inputSchema": obj(json!({
+                "id": id,
+                "content": { "type": "string" },
+                "base_version": { "type": "string", "description": "The `version` returned by read_note; the write fails if the note changed since then" }
+            }), &["id", "content"]),
             "annotations": write(false, true)
+        },
+        {
+            "name": "append_note",
+            "title": "Append to note",
+            "description": "Add Markdown to the end of a task's note (creating the note if needed) without touching the existing content. By default the text is preceded by a `### 🤖 <date time>` divider so the user can see what you added and when.",
+            "inputSchema": obj(json!({
+                "id": id,
+                "content": { "type": "string", "description": "Markdown to append" },
+                "stamp": { "type": "boolean", "description": "Precede it with a dated divider (default true)" }
+            }), &["id", "content"]),
+            "annotations": write(false, false)
         },
         {
             "name": "attach_file",
@@ -846,22 +870,45 @@ fn run_tool(dir: &Path, name: &str, args: &Map<String, Value>) -> R<(Value, Effe
                 Some(k) => (read_note_at(dir, &k)?, files_json(dir, &k)),
                 None => (String::new(), Vec::new()),
             };
-            Ok((json!({ "id": id, "note": note, "files": files }), Effects::default()))
+            let version = note_version(&note);
+            Ok((json!({ "id": id, "note": note, "version": version, "files": files }), Effects::default()))
         }
         "write_note" => {
             let id = normalize_task_id(arg_str(args, "id")?);
             let content = arg_str(args, "content")?;
+            let base = args.get("base_version").and_then(Value::as_str);
             let (done, line, key) = find_any(dir, &id)?;
             if key.is_none() && content.trim().is_empty() {
-                return Ok((json!({ "id": id, "has_note": false }), Effects::default()));
+                return Ok((json!({ "id": id, "has_note": false, "version": "" }), Effects::default()));
+            }
+            if key.is_none() && base.is_some_and(|b| !b.is_empty()) {
+                return Err(NOTE_CHANGED.into());
             }
             let key = match key {
                 Some(k) => k,
                 None => note_key_at(dir, done, line)?,
             };
-            write_note_at(dir, &key, content, false)?;
+            let (_, version) = write_note_at(dir, &key, content, false, base).map_err(|e| {
+                if e == NOTE_CONFLICT { NOTE_CHANGED.to_string() } else { e }
+            })?;
             let fx = Effects { changed: true, notes: vec![key], ..Effects::default() };
-            Ok((json!({ "id": id, "has_note": !content.trim().is_empty() }), fx))
+            Ok((json!({ "id": id, "has_note": !content.trim().is_empty(), "version": version }), fx))
+        }
+        "append_note" => {
+            let id = normalize_task_id(arg_str(args, "id")?);
+            let content = arg_str(args, "content")?;
+            if content.trim().is_empty() {
+                return Err("Nothing to append: content is empty".into());
+            }
+            let stamp = args.get("stamp").and_then(Value::as_bool).unwrap_or(true);
+            let (done, line, key) = find_any(dir, &id)?;
+            let key = match key {
+                Some(k) => k,
+                None => note_key_at(dir, done, line)?,
+            };
+            let version = append_note_at(dir, &key, content, stamp)?;
+            let fx = Effects { changed: true, notes: vec![key], ..Effects::default() };
+            Ok((json!({ "id": id, "version": version }), fx))
         }
         "attach_file" => {
             let id = normalize_task_id(arg_str(args, "id")?);
@@ -886,7 +933,7 @@ fn run_tool(dir: &Path, name: &str, args: &Map<String, Value>) -> R<(Value, Effe
                 let note = read_note_at(dir, &key)?;
                 let note = note.trim_end();
                 let content = if note.is_empty() { markdown.clone() } else { format!("{note}\n{markdown}") };
-                write_note_at(dir, &key, &content, false)?;
+                write_note_at(dir, &key, &content, false, None)?;
             }
             let fx = Effects { changed: true, notes: vec![key], ..Effects::default() };
             Ok((json!({ "id": id, "file": rel, "markdown": markdown, "appended": append }), fx))
@@ -1031,7 +1078,19 @@ mod tests {
         assert_eq!(call(&ctx, "set_task_status", json!({ "id": id2, "status": "done" }))["isError"], true);
 
         ok(&ctx, "write_note", json!({ "id": id2, "content": "# Plan\n- draft" }));
-        assert_eq!(ok(&ctx, "read_note", json!({ "id": id2 }))["note"], "# Plan\n- draft\n");
+        let read = ok(&ctx, "read_note", json!({ "id": id2 }));
+        assert_eq!(read["note"], "# Plan\n- draft\n");
+
+        // base_version：读完之后笔记又被改过，写入失败；append_note 不受影响
+        let v = read["version"].as_str().unwrap().to_string();
+        let appended = ok(&ctx, "append_note", json!({ "id": id2, "content": "- next", "stamp": false }));
+        let stale = call(&ctx, "write_note", json!({ "id": id2, "content": "# Plan", "base_version": v }));
+        assert_eq!(stale["isError"], true);
+        assert!(stale["content"][0]["text"].as_str().unwrap().contains("read_note again"));
+        assert_eq!(ok(&ctx, "read_note", json!({ "id": id2 }))["note"], "# Plan\n- draft\n- next\n");
+        let w = ok(&ctx, "write_note", json!({ "id": id2, "content": "# Plan\n- draft", "base_version": appended["version"] }));
+        assert_eq!(w["version"], v, "内容回到原样，版本也一样");
+        assert_eq!(call(&ctx, "append_note", json!({ "id": id2, "content": "  " }))["isError"], true);
 
         let moved = ok(&ctx, "move_task", json!({ "id": id2, "position": 5 }));
         assert_eq!(moved["position"], 1);

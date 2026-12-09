@@ -53,6 +53,8 @@ pub struct AppData {
     lock: Arc<Mutex<()>>,
     settings: Mutex<Settings>,
     mcp: Mutex<mcp::Service>,
+    /// 通过 `tinytd://task/<id>` 链接启动时要打开的任务
+    pending_task: Mutex<Option<String>>,
 }
 
 /// 托盘菜单项句柄，切换语言时用来更新文字
@@ -78,6 +80,8 @@ pub struct Settings {
     pub hotkey: String,
     /// 暂停（及隔天继续）时自动打开任务笔记
     pub auto_note: bool,
+    /// 窗口模式：`simple` 简单（窄窗口，卡片就地展开）| `split` 左右（左边列表，右边笔记）
+    pub layout: String,
 }
 
 impl Default for Settings {
@@ -90,6 +94,7 @@ impl Default for Settings {
             font_size: 13,
             hotkey: DEFAULT_HOTKEY.into(),
             auto_note: true,
+            layout: "simple".into(),
         }
     }
 }
@@ -112,6 +117,7 @@ impl Settings {
         self.close_action = pick(&self.close_action, &["minimize", "tray", "exit"], "minimize");
         self.theme = pick(&self.theme, &["auto", "light", "dark"], "auto");
         self.lang = pick(&self.lang, &["zh", "en"], "zh");
+        self.layout = pick(&self.layout, &["simple", "split"], "simple");
         self.font = self
             .font
             .chars()
@@ -182,6 +188,8 @@ pub struct Task {
     pub note: Option<String>,
     /// 笔记正文非空（主界面据此显示小标记）
     pub has_note: bool,
+    /// 笔记第一句有内容的话（去掉 Markdown 标记），列表里显示为摘要
+    pub note_summary: Option<String>,
     /// 正文里的 `+项目` 标记（不含 `+`）
     pub projects: Vec<String>,
 }
@@ -198,6 +206,7 @@ pub struct DoneTask {
     pub spent: Option<u32>,
     pub note: Option<String>,
     pub has_note: bool,
+    pub note_summary: Option<String>,
     pub projects: Vec<String>,
 }
 
@@ -472,6 +481,7 @@ fn load_tasks(dir: &Path) -> Vec<Task> {
         .enumerate()
         .map(|(id, line)| {
             let l = parse_active_line(line);
+            let (has_note, note_summary) = note_info(dir, &l.note);
             Task {
                 id,
                 uid: l.uid.unwrap_or_default(),
@@ -481,7 +491,8 @@ fn load_tasks(dir: &Path) -> Vec<Task> {
                 modified: l.modified,
                 doing: l.doing,
                 spent: l.spent,
-                has_note: has_note(dir, &l.note),
+                has_note,
+                note_summary,
                 note: l.note,
             }
         })
@@ -499,6 +510,7 @@ fn load_done(dir: &Path) -> Vec<DoneTask> {
             if let Some(c) = &completed {
                 l.fold_doing(c);
             }
+            let (has_note, note_summary) = note_info(dir, &l.note);
             DoneTask {
                 id,
                 uid: l.uid.unwrap_or_default(),
@@ -508,7 +520,8 @@ fn load_done(dir: &Path) -> Vec<DoneTask> {
                 completed: completed.unwrap_or_default(),
                 modified: l.modified,
                 spent: l.spent,
-                has_note: has_note(dir, &l.note),
+                has_note,
+                note_summary,
                 note: l.note,
             }
         })
@@ -521,9 +534,127 @@ fn notes_dir(dir: &Path) -> PathBuf {
     dir.join(NOTES_DIR)
 }
 
-fn has_note(dir: &Path, key: &Option<String>) -> bool {
-    key.as_deref()
-        .is_some_and(|k| notes_dir(dir).join(format!("{k}.md")).is_file())
+/// 笔记有没有内容，以及列表里显示的摘要
+fn note_info(dir: &Path, key: &Option<String>) -> (bool, Option<String>) {
+    let Some(k) = key.as_deref() else { return (false, None) };
+    match fs::read(notes_dir(dir).join(format!("{k}.md"))) {
+        Ok(bytes) => (true, note_summary(&String::from_utf8_lossy(&bytes))),
+        Err(_) => (false, None),
+    }
+}
+
+const SUMMARY_MAX: usize = 120;
+
+/// 分隔：暂停「⏸ 时间」、agent 追加「🤖 时间」、冲突时保留的「⇄ 我的版本 时间」
+fn is_stamp(heading: &str) -> bool {
+    heading.starts_with('⏸') || heading.starts_with('🤖') || heading.starts_with('⇄')
+}
+
+/// 笔记摘要：第一句有内容的话（跳过分隔、代码块、表格分隔行），去掉 Markdown 标记
+fn note_summary(md: &str) -> Option<String> {
+    let mut fence = false;
+    for raw in md.lines() {
+        let line = raw.trim();
+        if line.starts_with("```") || line.starts_with("~~~") {
+            fence = !fence;
+            continue;
+        }
+        if fence || line.is_empty() {
+            continue;
+        }
+        let head = line.trim_start_matches('#');
+        if head.len() != line.len() && head.starts_with(' ') && is_stamp(head.trim_start()) {
+            continue;
+        }
+        if line.chars().all(|c| matches!(c, '|' | '-' | ':' | ' ' | '*' | '_' | '=')) {
+            continue;
+        }
+        let text = plain_md(line);
+        if !text.is_empty() {
+            let mut out: String = text.chars().take(SUMMARY_MAX).collect();
+            if text.chars().count() > SUMMARY_MAX {
+                out.push('…');
+            }
+            return Some(out);
+        }
+    }
+    None
+}
+
+/// 一行 Markdown 去掉块级前缀（标题、引用、列表、任务框）和行内标记，链接只留文字，图片去掉
+fn plain_md(line: &str) -> String {
+    let mut s = line.trim();
+    loop {
+        let t = s.trim_start();
+        let digits = t.len() - t.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        let next = if let Some(r) = t.strip_prefix('>') {
+            Some(r)
+        } else if t.starts_with('#') && t.trim_start_matches('#').starts_with(' ') {
+            Some(t.trim_start_matches('#'))
+        } else if let Some(r) = ["- ", "* ", "+ ", "[ ] ", "[x] ", "[X] "].iter().find_map(|p| t.strip_prefix(p)) {
+            Some(r)
+        } else if digits > 0 && (t[digits..].starts_with(". ") || t[digits..].starts_with(") ")) {
+            Some(&t[digits + 2..])
+        } else {
+            None
+        };
+        match next {
+            Some(r) => s = r,
+            None => {
+                s = t;
+                break;
+            }
+        }
+    }
+    let chars: Vec<char> = s.trim_matches('|').chars().collect();
+    let find = |from: usize, c: char| (from..chars.len()).find(|&j| chars[j] == c);
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let next = chars.get(i + 1).copied();
+        if c == '\\' && next.is_some_and(|n| n.is_ascii_punctuation()) {
+            out.push(chars[i + 1]);
+            i += 2;
+            continue;
+        }
+        if c == '[' || (c == '!' && next == Some('[')) {
+            let open = if c == '!' { i + 1 } else { i };
+            if let Some(close) = find(open + 1, ']') {
+                if chars.get(close + 1) == Some(&'(') {
+                    if let Some(end) = find(close + 2, ')') {
+                        if c == '[' {
+                            out.extend(&chars[open + 1..close]);
+                        }
+                        i = end + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        match c {
+            '*' | '`' => {}
+            '~' if next == Some('~') => i += 1,
+            '|' => out.push_str(" · "),
+            _ => out.push(c),
+        }
+        i += 1;
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// 笔记版本：正文的 FNV-1a 哈希，没有笔记时为空串。
+/// 保存时带上打开 / 上次保存时的版本，对不上说明别处（agent、其他窗口）改过
+fn note_version(content: &str) -> String {
+    if content.is_empty() {
+        return String::new();
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in content.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{h:016x}")
 }
 
 /// 生成新的笔记编号：当前毫秒数的 36 进制，已被占用时顺延
@@ -780,6 +911,8 @@ fn image_mime(name: &str) -> &'static str {
 // ---------- 数据操作（调用方须已持有数据锁；界面命令与 MCP 共用） ----------
 
 const NOT_FOUND: &str = "任务不存在，可能刚被修改，请刷新后重试";
+/// 保存笔记时发现它在打开之后被别处（agent、其他窗口）改过；前端据此提示冲突
+const NOTE_CONFLICT: &str = "笔记已被其他地方修改";
 
 /// todo.txt 一行一个任务：换行等控制字符换成空格，去掉首尾空白
 fn clean_text(text: &str) -> R<String> {
@@ -814,6 +947,7 @@ fn add_task_at(dir: &Path, text: &str) -> R<Task> {
         spent: None,
         note: None,
         has_note: false,
+        note_summary: None,
     })
 }
 
@@ -1000,27 +1134,54 @@ fn ensure_ids(dir: &Path) -> R<()> {
 }
 
 /// 保存笔记正文；内容为空则删除文件。`prune` 时顺带清理不再引用的图片和文件。
-/// 返回「有没有笔记」是否因此改变
-fn write_note_at(dir: &Path, key: &str, content: &str, prune: bool) -> R<bool> {
+/// 给了 `base`（打开 / 上次保存时的版本）而笔记已被别处改过时返回 [`NOTE_CONFLICT`]，不写入。
+/// 返回（「有没有笔记」是否因此改变，新版本）
+fn write_note_at(dir: &Path, key: &str, content: &str, prune: bool, base: Option<&str>) -> R<(bool, String)> {
     check_note_key(key)?;
     if !note_referenced(dir, key) {
         return Err("笔记所属的任务已被删除".into());
     }
+    if let Some(base) = base {
+        if note_version(&read_note_at(dir, key)?) != base {
+            return Err(NOTE_CONFLICT.into());
+        }
+    }
     let nd = notes_dir(dir);
     let file = nd.join(format!("{key}.md"));
     let existed = file.is_file();
+    let mut body = String::new();
     if content.trim().is_empty() {
         let _ = fs::remove_file(&file);
     } else {
         fs::create_dir_all(&nd).map_err(|e| format!("写入失败：{e}"))?;
-        let mut body = content.trim_end().to_string();
+        body = content.trim_end().to_string();
         body.push('\n');
-        fs::write(&file, body).map_err(|e| format!("写入失败：{e}"))?;
+        fs::write(&file, &body).map_err(|e| format!("写入失败：{e}"))?;
     }
     if prune {
         prune_note_images(dir, key, content);
     }
-    Ok(existed != file.is_file())
+    Ok((existed != file.is_file(), note_version(&body)))
+}
+
+/// 在笔记末尾追加一段；`stamp` 时先加一行「### 🤖 时间」分隔。返回新版本
+fn append_note_at(dir: &Path, key: &str, text: &str, stamp: bool) -> R<String> {
+    let note = read_note_at(dir, key)?;
+    let note = note.trim_end();
+    let text = text.trim_matches('\n').trim_end();
+    let mut parts: Vec<String> = Vec::new();
+    if !note.is_empty() {
+        parts.push(note.to_string());
+    }
+    if stamp {
+        let ts = chrono::Local::now().format("%Y-%m-%d %H:%M");
+        parts.push(format!("### 🤖 {ts}"));
+    }
+    if !text.is_empty() {
+        parts.push(text.to_string());
+    }
+    let content = parts.join("\n");
+    Ok(write_note_at(dir, key, &content, false, None)?.1)
 }
 
 fn read_note_at(dir: &Path, key: &str) -> R<String> {
@@ -1180,15 +1341,31 @@ fn note_key(
     note_key_at(&state.dir, done, id)
 }
 
+#[derive(Serialize)]
+struct NoteDoc {
+    content: String,
+    /// 见 [`note_version`]；保存时原样带回
+    version: String,
+}
+
 #[tauri::command]
-fn read_note(state: State<AppData>, key: String) -> R<String> {
+fn read_note(state: State<AppData>, key: String) -> R<NoteDoc> {
     check_note_key(&key)?;
     let _g = guard(&state)?;
-    read_note_at(&state.dir, &key)
+    let content = read_note_at(&state.dir, &key)?;
+    Ok(NoteDoc { version: note_version(&content), content })
+}
+
+#[derive(Clone, Serialize)]
+struct NoteSaved {
+    key: String,
+    /// 「有没有笔记」变了（主窗口要刷新列表上的标记）
+    changed: bool,
 }
 
 /// 保存笔记正文；内容为空则删除文件。`prune` 时顺带清理不再引用的图片和文件（关闭笔记时）。
-/// 独立笔记窗口保存后若「有没有笔记」变了，通知主窗口刷新列表上的标记
+/// `base` 为打开 / 上次保存时的版本：笔记在此之后被别处改过时报 [`NOTE_CONFLICT`]，不写入。
+/// 返回新版本。独立笔记窗口保存后通知主窗口（刷新标记、右栏里正在看的这篇）
 #[tauri::command]
 fn write_note(
     window: WebviewWindow,
@@ -1196,14 +1373,15 @@ fn write_note(
     key: String,
     content: String,
     prune: bool,
-) -> R<()> {
+    base: Option<String>,
+) -> R<String> {
     check_note_key(&key)?;
     let _g = guard(&state)?;
-    let changed = write_note_at(&state.dir, &key, &content, prune)?;
-    if window.label() != "main" && changed {
-        let _ = window.emit_to("main", "note-saved", &key);
+    let (changed, version) = write_note_at(&state.dir, &key, &content, prune, base.as_deref())?;
+    if window.label() != "main" {
+        let _ = window.emit_to("main", "note-saved", NoteSaved { key, changed });
     }
-    Ok(())
+    Ok(version)
 }
 
 /// 保存粘贴/拖入的图片。请求体为图片原始字节，
@@ -1493,6 +1671,81 @@ fn focus_note_window(app: AppHandle, key: String, stamp: bool) -> bool {
     true
 }
 
+/// 笔记是否在独立窗口里打开着（左右模式下右栏据此只读，免得两处同时编辑互相覆盖）
+#[tauri::command]
+fn note_window_open(app: AppHandle, key: String) -> bool {
+    app.get_webview_window(&note_window_label(&key)).is_some()
+}
+
+/// 切换窗口模式时调整主窗口大小（逻辑像素，不含边框）。
+/// 窗口贴着屏幕右边时向左扩、右边缘不动，否则左边缘不动；超出屏幕就往里挪。
+/// `min_*` 为该模式下的最小尺寸
+#[tauri::command]
+fn resize_main(app: AppHandle, width: f64, height: f64, min_width: f64, min_height: f64) -> R<()> {
+    use tauri::{LogicalSize, PhysicalPosition, PhysicalSize};
+    let w = app.get_webview_window("main").ok_or("窗口不存在")?;
+    let err = |e: tauri::Error| format!("调整窗口失败：{e}");
+    let fin = |v: f64, min: f64| if v.is_finite() { v.clamp(min, 8000.0) } else { min };
+    let (min_width, min_height) = (fin(min_width, 300.0), fin(min_height, 300.0));
+    let (width, height) = (fin(width, min_width), fin(height, min_height));
+    if w.is_maximized().unwrap_or(false) {
+        let _ = w.unmaximize();
+    }
+    let scale = w.scale_factor().map_err(err)?;
+    let pos = w.outer_position().map_err(err)?;
+    let outer = w.outer_size().map_err(err)?;
+    let inner = w.inner_size().map_err(err)?;
+    let frame_w = outer.width.saturating_sub(inner.width) as i32;
+    let frame_h = outer.height.saturating_sub(inner.height) as i32;
+    let mut iw = (width * scale).round() as i32;
+    let mut ih = (height * scale).round() as i32;
+    let mut x = pos.x;
+    let mut y = pos.y;
+    if let Some(m) = w.current_monitor().ok().flatten() {
+        let area = m.work_area();
+        let (mx, my) = (area.position.x, area.position.y);
+        let (mw, mh) = (area.size.width as i32, area.size.height as i32);
+        iw = iw.min(mw - frame_w);
+        ih = ih.min(mh - frame_h);
+        let right = pos.x + outer.width as i32;
+        let docked_right = (mx + mw - right).abs() <= (16.0 * scale) as i32;
+        if docked_right {
+            x = right - (iw + frame_w);
+        }
+        x = x.clamp(mx, (mx + mw - iw - frame_w).max(mx));
+        y = y.clamp(my, (my + mh - ih - frame_h).max(my));
+    }
+    // 先放开最小尺寸，缩小时才不会被旧的下限卡住
+    let _ = w.set_min_size(Some(LogicalSize::new(300.0, 300.0)));
+    w.set_size(PhysicalSize::new(iw.max(1) as u32, ih.max(1) as u32)).map_err(err)?;
+    w.set_position(PhysicalPosition::new(x, y)).map_err(err)?;
+    w.set_min_size(Some(LogicalSize::new(min_width, min_height))).map_err(err)?;
+    Ok(())
+}
+
+/// 从 `tinytd://task/<id>`（或 `tinytd:<id>`）链接里取出任务 ID
+fn task_link_id(url: &str) -> Option<String> {
+    if !url.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("tinytd:")) {
+        return None;
+    }
+    let id = normalize_task_id(url.split(['?', '#']).next().unwrap_or(url));
+    let id = id.strip_prefix("task/").unwrap_or(&id).to_string();
+    valid_task_id(&id).then_some(id)
+}
+
+/// 打开链接指向的任务：唤起主窗口并让界面定位过去
+fn open_task_link(app: &AppHandle, url: &str) {
+    let Some(id) = task_link_id(url) else { return };
+    show_main(app);
+    let _ = app.emit_to("main", "open-task", &id);
+}
+
+/// 启动时（通过链接启动）还没处理的任务 ID：界面加载好后取走
+#[tauri::command]
+fn take_open_task(state: State<AppData>) -> Option<String> {
+    state.pending_task.lock().ok().and_then(|mut p| p.take())
+}
+
 /// 用系统默认程序打开目录 / 文件 / 链接，失败时返回错误供前端提示。
 /// macOS 从 Finder 启动时 PATH 很精简，用绝对路径并检查退出码，避免静默失败
 #[cfg(target_os = "macos")]
@@ -1616,10 +1869,12 @@ pub fn run() {
     #[cfg(windows)]
     init_webview_dir();
     tauri::Builder::default()
-        // 必须最先注册：重复启动时把已运行的实例唤起，新进程随即退出
+        // 必须最先注册：重复启动时把已运行的实例唤起，新进程随即退出；
+        // 带着 tinytd:// 链接的重复启动由 deep-link 插件转交给下面的 on_open_url
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_main(app);
         }))
+        .plugin(tauri_plugin_deep_link::init())
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 // 只会注册当前设置里的那一个热键，按下即切换窗口
@@ -1653,15 +1908,17 @@ pub fn run() {
             }
         })
         .on_window_event(|w, e| {
-            // 主窗口已隐藏到托盘时，最后一个笔记窗口关闭后也要隐藏 Dock 图标
-            #[cfg(target_os = "macos")]
-            {
-                if let WindowEvent::Destroyed = e {
-                    if w.label() != "main" {
-                        sync_dock(w.app_handle(), Some(w.label()));
-                    }
-                    return;
+            if let WindowEvent::Destroyed = e {
+                // 独立笔记窗口关了：主窗口右栏里这篇笔记不再只读
+                if let Some(key) = w.label().strip_prefix("note-") {
+                    let _ = w.app_handle().emit_to("main", "note-window-closed", key);
                 }
+                // 主窗口已隐藏到托盘时，最后一个笔记窗口关闭后也要隐藏 Dock 图标
+                #[cfg(target_os = "macos")]
+                if w.label() != "main" {
+                    sync_dock(w.app_handle(), Some(w.label()));
+                }
+                return;
             }
             // 主窗口关闭按钮的行为由设置决定；`exit` 时连同独立笔记窗口一起退出
             if let WindowEvent::CloseRequested { api, .. } = e {
@@ -1760,7 +2017,29 @@ pub fn run() {
                 lock,
                 settings: Mutex::new(settings),
                 mcp: Mutex::new(service),
+                pending_task: Mutex::new(None),
             });
+
+            // tinytd://task/<id> 链接：Windows / Linux 运行时登记协议（安装包也会登记；失败不影响使用）
+            {
+                use tauri_plugin_deep_link::DeepLinkExt;
+                #[cfg(any(windows, target_os = "linux"))]
+                let _ = app.deep_link().register_all();
+                let handle = app.handle().clone();
+                app.deep_link().on_open_url(move |ev| {
+                    for url in ev.urls() {
+                        open_task_link(&handle, url.as_str());
+                    }
+                });
+                let first = app.deep_link().get_current().ok().flatten().and_then(|urls| {
+                    urls.iter().find_map(|u| task_link_id(u.as_str()))
+                });
+                if let (Some(id), Some(state)) = (first, app.try_state::<AppData>()) {
+                    if let Ok(mut p) = state.pending_task.lock() {
+                        *p = Some(id);
+                    }
+                }
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -1792,7 +2071,10 @@ pub fn run() {
             open_note_file,
             reveal_note_file,
             open_note_window,
-            focus_note_window
+            focus_note_window,
+            note_window_open,
+            resize_main,
+            take_open_task
         ])
         .run(tauri::generate_context!())
         .expect("tinyTD 启动失败");
@@ -1984,9 +2266,11 @@ mod tests {
             font_size: 99,
             hotkey: " Ctrl+Alt+T ".into(),
             auto_note: false,
+            layout: "grid".into(),
         }
         .sanitized();
         assert_eq!(s.close_action, "minimize");
+        assert_eq!(s.layout, "simple");
         assert_eq!(s.theme, "dark");
         assert_eq!(s.lang, "zh");
         assert_eq!(s.font, "Foo  b");
@@ -2113,6 +2397,57 @@ mod tests {
         remove_note(&dir, &a);
         assert!(!notes_dir(&dir).join(format!("{a}.md")).exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn note_summaries() {
+        let md = "### ⏸ 2026-11-28 11:40\n\n```js\nconst a = 1;\n```\n- [ ] 等 **张三** 给 [退款 API](mi2x8k0a/api.md) 文档 ![](mi2x8k0a/1.png)\n第二行";
+        assert_eq!(note_summary(md).as_deref(), Some("等 张三 给 退款 API 文档"));
+        assert_eq!(note_summary("### 🤖 2026-12-09 10:00\n> 1. `a\\*b` ~~旧~~").as_deref(), Some("a*b 旧"));
+        assert_eq!(note_summary("| 项 | 值 |\n|---|---|\n").as_deref(), Some("项 · 值"));
+        assert_eq!(note_summary("## 计划").as_deref(), Some("计划"));
+        assert_eq!(note_summary("### ⏸ 2026-11-28 11:40\n\n"), None);
+        let long = note_summary(&"字".repeat(200)).unwrap();
+        assert_eq!(long.chars().count(), SUMMARY_MAX + 1);
+        assert!(long.ends_with('…'));
+    }
+
+    #[test]
+    fn note_versions_guard_writes() {
+        let dir = std::env::temp_dir().join(format!("tinytd-ver-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(TODO_FILE), "2026-11-25T10:00 写周报 note:abcd\n").unwrap();
+        assert_eq!(note_version(""), "", "没有笔记的版本为空");
+        let (changed, v1) = write_note_at(&dir, "abcd", "a", false, Some("")).unwrap();
+        assert!(changed);
+        assert_eq!(v1, note_version(&read_note_at(&dir, "abcd").unwrap()));
+        // 别处改过之后，带旧版本的保存被拒绝，内容不变
+        let (_, v2) = write_note_at(&dir, "abcd", "b", false, None).unwrap();
+        assert_ne!(v1, v2);
+        assert_eq!(write_note_at(&dir, "abcd", "c", false, Some(&v1)).unwrap_err(), NOTE_CONFLICT);
+        assert_eq!(read_note_at(&dir, "abcd").unwrap(), "b\n");
+        let (_, v3) = write_note_at(&dir, "abcd", "c", false, Some(&v2)).unwrap();
+        // 追加：保留原文，加分隔
+        let v4 = append_note_at(&dir, "abcd", "\n新进展\n", true).unwrap();
+        let note = read_note_at(&dir, "abcd").unwrap();
+        assert!(note.starts_with("c\n### 🤖 ") && note.ends_with("\n新进展\n"), "{note}");
+        assert_eq!(v4, note_version(&note));
+        assert_ne!(v3, v4);
+        append_note_at(&dir, "abcd", "x", false).unwrap();
+        assert!(read_note_at(&dir, "abcd").unwrap().ends_with("新进展\nx\n"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn task_links() {
+        assert_eq!(task_link_id("tinytd://task/3F9A1C").as_deref(), Some("3f9a1c"));
+        assert_eq!(task_link_id("tinytd://task/3f9a1c/?from=x").as_deref(), Some("3f9a1c"));
+        assert_eq!(task_link_id("tinytd:3f9a1c").as_deref(), Some("3f9a1c"));
+        assert_eq!(task_link_id("TINYTD://3f9a1c#top").as_deref(), Some("3f9a1c"));
+        for bad in ["https://x.com/3f9a1c", "tinytd://task/../x", "tinytd:", "ttd:3f9a1c", "tiny"] {
+            assert_eq!(task_link_id(bad), None, "{bad}");
+        }
     }
 
     #[test]
