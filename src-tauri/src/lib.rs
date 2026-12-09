@@ -80,7 +80,7 @@ pub struct Settings {
     pub hotkey: String,
     /// 暂停（及隔天继续）时自动打开任务笔记
     pub auto_note: bool,
-    /// 窗口模式：`simple` 简单（窄窗口，卡片就地展开）| `split` 左右（左边列表，右边笔记）
+    /// 笔记栏：`simple` 打开笔记时才展开、关掉后收起 | `split` 固定展开（窗口一直保持宽的）
     pub layout: String,
 }
 

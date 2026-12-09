@@ -916,5 +916,6 @@ const NoteEditor = (() => {
     openChip: (chip, toast) => openFile(chip, false, toast),
     viewImages: (imgs, i) => Viewer.open(imgs, i),
     PENCIL,
+    localTs,
   };
 })();

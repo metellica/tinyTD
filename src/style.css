@@ -316,21 +316,8 @@ header { display: flex; align-items: center; gap: 8px; padding: 14px 14px 0; }
   font-family: ui-monospace, 'Cascadia Mono', Consolas, Menlo, monospace;
   cursor: copy;
 }
-.row:hover .uid, .row.expanded .uid { visibility: visible; }
+.row:hover .uid, .row.selected .uid { visibility: visible; }
 .uid:hover { color: var(--accent); background: var(--surface-2); }
-
-.edit {
-  width: 100%;
-  height: calc(var(--fs) * 1.6 + 2px);
-  font-size: calc(var(--fs) + 1px);
-  line-height: 1.6;
-  letter-spacing: 0.2px;
-  background: transparent;
-  border: none;
-  box-shadow: inset 0 -1px 0 var(--accent);
-  outline: none;
-  user-select: text;
-}
 
 .act { visibility: hidden; height: 22px; min-width: 22px; padding: 0 4px; }
 .act .i { width: 13px; height: 13px; }
@@ -735,59 +722,23 @@ select option { background: var(--bg); color: var(--text); }
 
 /* ---------- 任务笔记 ---------- */
 
-#note { background: var(--bg); }
-.note-head { align-items: flex-start; padding-bottom: 8px; border-bottom: 1px solid var(--hairline); }
-.note-titles { flex: 1; min-width: 0; padding-top: 3px; }
-.note-head h2 {
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-  word-break: break-word;
-  line-height: 1.45;
+/* 暂停后在任务下方记一句 */
+.jot {
+  display: block;
+  width: 100%;
+  height: 28px;
+  margin-top: 6px;
+  padding: 0 10px;
+  border: 1px solid var(--accent);
+  border-radius: 6px;
+  background: var(--bg);
+  font-size: calc(var(--fs) - 0.5px);
+  outline: none;
+  box-shadow: 0 0 0 3px var(--accent-soft);
+  user-select: text;
 }
-.note-meta { margin-top: 2px; font-size: calc(var(--fs) - 2px); color: var(--muted); font-variant-numeric: tabular-nums; }
-.note-body { padding: 10px 16px 16px; cursor: text; }
-.note-body::-webkit-scrollbar-thumb { border-color: var(--bg); }
-
-/* ---------- 展开的卡片 ---------- */
-
-.row.expanded {
-  align-items: flex-start;
-  margin: 6px 0;
-  padding: 10px 6px 10px 4px;
-  background: var(--card);
-  box-shadow: 0 0 0 1px var(--hairline-strong), 0 6px 18px rgba(20, 24, 40, 0.08);
-}
-.row.expanded:hover { background: var(--card); }
-.row.expanded.doing, .row.expanded.doing:hover { background: var(--doing-bg); }
-.row.expanded .handle { visibility: hidden; }
-.row.expanded .act { visibility: visible; }
-/* 圆圈、行尾按钮与标题第一行对齐 */
-.row.expanded .check, .row.expanded .done-mark { margin-top: calc((var(--fs) + 1px) * 0.8 - 8px); }
-.row.expanded .handle { margin-top: calc((var(--fs) + 1px) * 0.8 - 10px); }
-.row.expanded .act { margin-top: calc((var(--fs) + 1px) * 0.8 - 11px); }
-.row.expanded .doing-bar { top: 14px; bottom: auto; height: 16px; }
-/* 删除与收起拉开距离，免得误点 */
-.row.expanded .act.danger { margin-left: 6px; }
-/* 卡片展开时列表底部留白：总有一块空白可点来收起 */
-#list:has(.row.expanded) { padding-bottom: 48px; scroll-padding-bottom: 48px; }
-.edit.title { font-weight: 500; }
-
-.card-note {
-  margin-top: 8px;
-  padding-top: 8px;
-  border-top: 1px solid var(--hairline);
-  max-height: 55vh;
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  cursor: text;
-}
-.card-note::-webkit-scrollbar { width: 6px; }
-.card-note::-webkit-scrollbar-thumb { background: var(--surface-2); border-radius: 6px; }
-.card-note :is(#note-editor, .note-read) { min-height: 1.7em; font-size: var(--fs); }
-/* 卡片里的图片按缩略图显示，点开看大图 */
-.card-note :is(#note-editor, .note-read) img { max-height: 180px; }
+.jot::placeholder { color: var(--muted); }
+.jot[readonly] { opacity: 0.6; box-shadow: none; }
 
 /* 有笔记的小标记 */
 .note-mark { display: flex; align-items: center; height: 22px; color: var(--muted); opacity: 0.75; flex: none; }
@@ -1069,7 +1020,6 @@ select option { background: var(--bg); color: var(--text); }
 /* 同一个笔记区里阅读视图与编辑器二选一 */
 .note-box.reading #note-editor, .note-box:not(.reading) #note-read { display: none; }
 .note-read { user-select: text; cursor: auto; }
-.card-note:has(.note-box.reading), .note-body:has(.note-box.reading) { cursor: default; }
 .note-read .blank { height: 0.85em; }
 .note-read hr { height: 1px; margin: 10px 0; border: none; background: var(--hairline-strong); }
 :is(#note-editor, .doc-view) li + li, :is(#note-editor, .doc-view) li > :is(ul, ol) { margin-top: 1px; }
