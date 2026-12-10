@@ -85,12 +85,16 @@ svg.i { width: 14px; height: 14px; flex: none; display: block; }
 
 header { display: flex; align-items: center; gap: 8px; padding: 14px 14px 0; }
 
-.tabs { flex: 1; display: flex; gap: 4px; }
+/* 页签文字永不折行；字号大、窗口窄到放不下时，页签条横向滚动而不是挤压换行 */
+.tabs { flex: 1; min-width: 0; display: flex; gap: 4px; overflow-x: auto; scrollbar-width: none; }
+.tabs::-webkit-scrollbar { display: none; }
 
 .tab {
+  flex: none;
   display: flex;
   align-items: center;
   gap: 6px;
+  white-space: nowrap;
   height: 28px;
   padding: 0 10px;
   border: none;
@@ -129,6 +133,7 @@ header { display: flex; align-items: center; gap: 8px; padding: 14px 14px 0; }
   cursor: pointer;
   color: var(--muted);
   font-size: calc(var(--fs) - 1px);
+  white-space: nowrap;
   flex: none;
   transition: color 0.12s, background 0.12s;
 }

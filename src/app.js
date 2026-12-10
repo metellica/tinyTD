@@ -1623,7 +1623,8 @@ els.list.addEventListener('scroll', hidePeek);
 // 窄窗口只有列表，点任务后笔记盖住列表（← 回到列表）；宽窗口左边列表、右边笔记。
 // 两种宽度各自记住窗口大小；没记过时用默认值。点任务永远不改窗口大小
 const WIDE_MIN = 700;
-const MIN_W = 340;
+const MIN_W = 360; // 默认字号下英文顶栏（页签 + 按钮）不被挤压的最小宽度
+const SIDE_MIN = 360;
 const LAYOUTS = {
   simple: { w: 380, minH: 520 },
   split: { w: 1080, minH: 480 },
@@ -1716,7 +1717,7 @@ window.addEventListener('resize', () => {
 // 中间的分隔条：拖动调整列表宽度，双击恢复默认
 let sideW = Number(localStorage.getItem(SIDE_KEY)) || 380;
 function setSideW(px) {
-  const w = Math.round(Math.min(Math.max(px, 300), Math.max(300, innerWidth - 400)));
+  const w = Math.round(Math.min(Math.max(px, SIDE_MIN), Math.max(SIDE_MIN, innerWidth - 400)));
   document.documentElement.style.setProperty('--side-w', `${w}px`);
   return w;
 }
