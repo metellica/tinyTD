@@ -29,6 +29,7 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 const DEFAULT_HOTKEY: &str = "Ctrl+K";
 const TODO_FILE: &str = "todo.txt";
 const DONE_FILE: &str = "done.txt";
+const RECORDS_FILE: &str = "records.txt";
 const SETTINGS_FILE: &str = "settings.json";
 const NOTES_DIR: &str = "notes";
 /// 笔记 URI 协议：前端通过 `convertFileSrc("<编号>/<文件>", "tdnote")` 显示笔记里的图片
@@ -210,6 +211,23 @@ pub struct DoneTask {
     pub projects: Vec<String>,
 }
 
+/// 归档：总结、结论、决策等沉淀下来的内容，不在待办流里；正文是一篇笔记
+#[derive(Debug, Clone, Serialize)]
+pub struct Record {
+    pub id: usize,
+    pub uid: String,
+    /// 标题
+    pub text: String,
+    pub created: String,
+    pub modified: Option<String>,
+    pub note: Option<String>,
+    pub has_note: bool,
+    pub note_summary: Option<String>,
+    pub projects: Vec<String>,
+    /// 关联的任务 ID
+    pub tasks: Vec<String>,
+}
+
 /// todo.txt 的项目标记：空白分隔、以 `+` 开头、紧跟一个字母（含中文）的词，如 `+工作`、`+japan2026`
 /// `+1`、`+5%`、`C++` 这类不算；重复的只取一次，保持出现顺序
 fn projects_of(text: &str) -> Vec<String> {
@@ -314,7 +332,7 @@ fn valid_task_id(s: &str) -> bool {
 fn normalize_task_id(s: &str) -> String {
     let s = s.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
     let mut r = s.as_str();
-    for p in ["tinytd://task/", "tinytd://", "tinytd:", "ttd://task/", "ttd://", "ttd:"] {
+    for p in ["tinytd://task/", "tinytd://record/", "tinytd://", "tinytd:", "ttd://task/", "ttd://", "ttd:"] {
         if let Some(x) = r.strip_prefix(p) {
             r = x;
             break;
@@ -441,6 +459,36 @@ fn split_done_line(line: &str) -> (Option<String>, String) {
     }
 }
 
+/// 解析归档行：与待办行相同的标记，外加行尾的 `task:<ID>,<ID>`（关联的任务）
+fn parse_record_line(line: &str) -> (ActiveLine, Vec<String>) {
+    let mut rest = line.trim_end();
+    let mut groups: Vec<Vec<String>> = Vec::new();
+    while let Some((head, tail)) = rest.rsplit_once(' ') {
+        let Some(v) = tail.strip_prefix("task:") else { break };
+        if !v.split(',').all(valid_task_id) {
+            break;
+        }
+        groups.push(v.split(',').map(str::to_string).collect());
+        rest = head.trim_end();
+    }
+    let mut tasks: Vec<String> = Vec::new();
+    for id in groups.into_iter().rev().flatten() {
+        if !tasks.contains(&id) {
+            tasks.push(id);
+        }
+    }
+    (parse_active_line(rest), tasks)
+}
+
+fn record_line(l: &ActiveLine, tasks: &[String]) -> String {
+    let mut line = l.to_line();
+    if !tasks.is_empty() {
+        line.push_str(" task:");
+        line.push_str(&tasks.join(","));
+    }
+    line
+}
+
 // ---------- 文件读写 ----------
 
 fn read_lines(path: &Path) -> Vec<String> {
@@ -523,6 +571,29 @@ fn load_done(dir: &Path) -> Vec<DoneTask> {
                 has_note,
                 note_summary,
                 note: l.note,
+            }
+        })
+        .collect()
+}
+
+fn load_records(dir: &Path) -> Vec<Record> {
+    read_lines(&dir.join(RECORDS_FILE))
+        .iter()
+        .enumerate()
+        .map(|(id, line)| {
+            let (l, tasks) = parse_record_line(line);
+            let (has_note, note_summary) = note_info(dir, &l.note);
+            Record {
+                id,
+                uid: l.uid.unwrap_or_default(),
+                projects: projects_of(&l.text),
+                text: l.text,
+                created: l.created.unwrap_or_default(),
+                modified: l.modified,
+                has_note,
+                note_summary,
+                note: l.note,
+                tasks,
             }
         })
         .collect()
@@ -700,14 +771,18 @@ fn remove_note(dir: &Path, key: &str) {
     let _ = fs::remove_dir_all(nd.join(key));
 }
 
-/// 笔记是否仍归某个待办 / 已完成任务所有（任务删掉后不再接受写入，免得留下孤儿文件）
+/// 笔记是否仍归某个待办 / 已完成任务或归档所有（删掉后不再接受写入，免得留下孤儿文件）
 fn note_referenced(dir: &Path, key: &str) -> bool {
     let has = |file: &str, done: bool| {
         read_lines(&dir.join(file))
             .iter()
             .any(|l| note_of_line(l, done).as_deref() == Some(key))
     };
-    has(TODO_FILE, false) || has(DONE_FILE, true)
+    has(TODO_FILE, false)
+        || has(DONE_FILE, true)
+        || read_lines(&dir.join(RECORDS_FILE))
+            .iter()
+            .any(|l| parse_record_line(l).0.note.as_deref() == Some(key))
 }
 
 fn note_window_label(key: &str) -> String {
@@ -1088,12 +1163,13 @@ fn edit_line(line: &str, done: bool, f: impl FnOnce(&mut ActiveLine)) -> String 
     }
 }
 
-/// 待办与已完成里已有的全部任务 ID
+/// 待办、已完成与归档里已有的全部 ID（三者共用一个空间，agent 拿一个 ID 就能找到它）
 fn task_ids(dir: &Path) -> HashSet<String> {
     [(TODO_FILE, false), (DONE_FILE, true)]
         .iter()
         .flat_map(|&(file, done)| read_lines(&dir.join(file)).into_iter().map(move |l| (l, done)))
         .filter_map(|(l, done)| uid_of_line(&l, done))
+        .chain(read_lines(&dir.join(RECORDS_FILE)).iter().filter_map(|l| parse_record_line(l).0.uid))
         .collect()
 }
 
@@ -1130,7 +1206,97 @@ fn ensure_ids(dir: &Path) -> R<()> {
             write_lines(&dir.join(file), lines)?;
         }
     }
+    let path = dir.join(RECORDS_FILE);
+    let mut lines = read_lines(&path);
+    let mut changed = false;
+    for line in lines.iter_mut() {
+        let (mut l, tasks) = parse_record_line(line);
+        if l.uid.as_ref().is_some_and(|u| seen.insert(u.clone())) {
+            continue;
+        }
+        let u = new_task_id(&taken);
+        taken.insert(u.clone());
+        seen.insert(u.clone());
+        l.uid = Some(u);
+        *line = record_line(&l, &tasks);
+        changed = true;
+    }
+    if changed {
+        write_lines(&path, &lines)?;
+    }
     Ok(())
+}
+
+const RECORD_NOT_FOUND: &str = "归档不存在，可能已被删除";
+
+/// 新建归档：分配 ID 和笔记编号，正文写进笔记；`tasks` 为关联的任务 ID
+fn add_record_at(dir: &Path, title: &str, content: &str, tasks: &[String]) -> R<Record> {
+    let text = clean_text(title)?;
+    let uid = new_task_id(&task_ids(dir));
+    let key = new_note_key(dir);
+    let l = ActiveLine {
+        text,
+        uid: Some(uid.clone()),
+        created: Some(now_ts()),
+        note: Some(key.clone()),
+        ..ActiveLine::default()
+    };
+    append_line(&dir.join(RECORDS_FILE), &record_line(&l, tasks))?;
+    write_note_at(dir, &key, content, false, None)?;
+    load_records(dir).into_iter().find(|r| r.uid == uid).ok_or_else(|| RECORD_NOT_FOUND.into())
+}
+
+/// 按 ID 找归档所在的行
+fn record_line_of(dir: &Path, uid: &str) -> R<usize> {
+    let uid = normalize_task_id(uid);
+    read_lines(&dir.join(RECORDS_FILE))
+        .iter()
+        .position(|l| parse_record_line(l).0.uid.as_deref() == Some(uid.as_str()))
+        .ok_or_else(|| RECORD_NOT_FOUND.into())
+}
+
+/// 改归档的标题和 / 或关联的任务
+fn update_record_at(dir: &Path, id: usize, title: Option<&str>, tasks: Option<Vec<String>>) -> R<()> {
+    let path = dir.join(RECORDS_FILE);
+    let mut lines = read_lines(&path);
+    let (mut l, old) = parse_record_line(lines.get(id).ok_or(RECORD_NOT_FOUND)?);
+    if let Some(t) = title {
+        l.text = clean_text(t)?;
+    }
+    l.modified = Some(now_ts());
+    lines[id] = record_line(&l, &tasks.unwrap_or(old));
+    write_lines(&path, &lines)
+}
+
+/// 删除归档；连同笔记一起删掉，返回被删笔记的编号
+fn delete_record_at(dir: &Path, id: usize) -> R<Option<String>> {
+    let path = dir.join(RECORDS_FILE);
+    let mut lines = read_lines(&path);
+    if id >= lines.len() {
+        return Err(RECORD_NOT_FOUND.into());
+    }
+    let line = lines.remove(id);
+    write_lines(&path, &lines)?;
+    let key = parse_record_line(&line).0.note;
+    if let Some(k) = &key {
+        remove_note(dir, k);
+    }
+    Ok(key)
+}
+
+/// 归档的笔记编号；手工编辑丢了 `note:` 时补一个
+fn record_note_key_at(dir: &Path, id: usize) -> R<String> {
+    let path = dir.join(RECORDS_FILE);
+    let mut lines = read_lines(&path);
+    let (mut l, tasks) = parse_record_line(lines.get(id).ok_or(RECORD_NOT_FOUND)?);
+    if let Some(k) = l.note {
+        return Ok(k);
+    }
+    let key = new_note_key(dir);
+    l.note = Some(key.clone());
+    lines[id] = record_line(&l, &tasks);
+    write_lines(&path, &lines)?;
+    Ok(key)
 }
 
 /// 保存笔记正文；内容为空则删除文件。`prune` 时顺带清理不再引用的图片和文件。
@@ -1297,6 +1463,39 @@ fn clear_done(app: AppHandle, state: State<AppData>, project: Option<String>) ->
     Ok(())
 }
 
+#[tauri::command]
+fn list_records(state: State<AppData>) -> R<Vec<Record>> {
+    let _g = guard(&state)?;
+    ensure_ids(&state.dir)?;
+    Ok(load_records(&state.dir))
+}
+
+/// 在界面里新建一条空白归档（正文随后在笔记里写）
+#[tauri::command]
+fn add_record(state: State<AppData>, text: String) -> R<Record> {
+    clean_text(&text)?;
+    let _g = guard(&state)?;
+    add_record_at(&state.dir, &text, "", &[])
+}
+
+#[tauri::command]
+fn rename_record(state: State<AppData>, uid: String, text: String) -> R<()> {
+    clean_text(&text)?;
+    let _g = guard(&state)?;
+    let id = record_line_of(&state.dir, &uid)?;
+    update_record_at(&state.dir, id, Some(&text), None)
+}
+
+#[tauri::command]
+fn delete_record(app: AppHandle, state: State<AppData>, uid: String) -> R<()> {
+    let _g = guard(&state)?;
+    let id = record_line_of(&state.dir, &uid)?;
+    if let Some(key) = delete_record_at(&state.dir, id)? {
+        notify_note_deleted(&app, &key);
+    }
+    Ok(())
+}
+
 /// 把已完成行分成 (要清掉的, 保留的)；`project` 为空时全部清掉
 fn split_by_project(lines: Vec<String>, project: Option<&str>) -> (Vec<String>, Vec<String>) {
     match project {
@@ -1334,6 +1533,12 @@ fn note_key(
     let done = match scope.as_str() {
         "todo" => false,
         "done" => true,
+        "record" => {
+            let rs = load_records(&state.dir);
+            let same = |r: &&Record| r.created == created && r.text == text;
+            let r = rs.get(id).filter(same).or_else(|| rs.iter().find(same)).ok_or(RECORD_NOT_FOUND)?;
+            return record_note_key_at(&state.dir, r.id);
+        }
         _ => return Err("参数无效".into()),
     };
     let lines = read_lines(&state.dir.join(if done { DONE_FILE } else { TODO_FILE }));
@@ -1729,7 +1934,7 @@ fn task_link_id(url: &str) -> Option<String> {
         return None;
     }
     let id = normalize_task_id(url.split(['?', '#']).next().unwrap_or(url));
-    let id = id.strip_prefix("task/").unwrap_or(&id).to_string();
+    let id = id.strip_prefix("task/").or_else(|| id.strip_prefix("record/")).unwrap_or(&id).to_string();
     valid_task_id(&id).then_some(id)
 }
 
@@ -2060,6 +2265,10 @@ pub fn run() {
             restore_task,
             delete_done,
             clear_done,
+            list_records,
+            add_record,
+            rename_record,
+            delete_record,
             note_key,
             read_note,
             write_note,
@@ -2451,9 +2660,44 @@ mod tests {
         assert_eq!(task_link_id("tinytd://task/3f9a1c/?from=x").as_deref(), Some("3f9a1c"));
         assert_eq!(task_link_id("tinytd:3f9a1c").as_deref(), Some("3f9a1c"));
         assert_eq!(task_link_id("TINYTD://3f9a1c#top").as_deref(), Some("3f9a1c"));
+        assert_eq!(task_link_id("tinytd://record/7b2e0d").as_deref(), Some("7b2e0d"));
         for bad in ["https://x.com/3f9a1c", "tinytd://task/../x", "tinytd:", "ttd:3f9a1c", "tiny"] {
             assert_eq!(task_link_id(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn record_lines_and_ids() {
+        let line = "2026-12-10T16:01 评审 +mcp id:7b2e0d note:mi2x8k0a mod:2026-12-11T09:00 task:3f9a1c,91b3d7";
+        let (l, tasks) = parse_record_line(line);
+        assert_eq!((l.text.as_str(), l.uid.as_deref(), l.note.as_deref()), ("评审 +mcp", Some("7b2e0d"), Some("mi2x8k0a")));
+        assert_eq!(tasks, ["3f9a1c", "91b3d7"]);
+        assert_eq!(record_line(&l, &tasks), line, "原样写回");
+        assert_eq!(parse_record_line("看 task:不是ID").0.text, "看 task:不是ID");
+
+        let dir = std::env::temp_dir().join(format!("tinytd-records-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // 手工加的行没有 ID、与任务 ID 撞了：补上新的，任务的不动
+        fs::write(dir.join(TODO_FILE), "2026-12-01T09:00 任务 id:aaaaaa\n").unwrap();
+        fs::write(dir.join(RECORDS_FILE), "2026-12-01T10:00 手写的归档\n2026-12-01T11:00 撞号 id:aaaaaa\n").unwrap();
+        ensure_ids(&dir).unwrap();
+        let rs = load_records(&dir);
+        assert!(rs.iter().all(|r| valid_task_id(&r.uid) && r.uid != "aaaaaa"), "{rs:?}");
+        assert_eq!(load_tasks(&dir)[0].uid, "aaaaaa");
+
+        // 归档的笔记可写；删掉归档后笔记一起删
+        let key = record_note_key_at(&dir, 0).unwrap();
+        write_note_at(&dir, &key, "结论", false, None).unwrap();
+        let r = add_record_at(&dir, "新归档", "正文", &["aaaaaa".into()]).unwrap();
+        assert_eq!((r.has_note, r.tasks.as_slice()), (true, &["aaaaaa".to_string()][..]));
+        update_record_at(&dir, r.id, Some("改名"), None).unwrap();
+        let r2 = load_records(&dir).pop().unwrap();
+        assert_eq!((r2.text.as_str(), r2.tasks.len(), r2.modified.is_some()), ("改名", 1, true));
+        assert_eq!(delete_record_at(&dir, 0).unwrap(), Some(key.clone()));
+        assert!(!notes_dir(&dir).join(format!("{key}.md")).exists());
+        assert!(write_note_at(&dir, &key, "x", false, None).is_err(), "归档删了，笔记不再接受写入");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

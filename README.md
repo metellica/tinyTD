@@ -58,7 +58,7 @@ Grab the installer for your platform from the [Releases](https://github.com/mete
 | Clear done | "Clear" at the top right (asks for confirmation); while filtering by a project, only that project's completed tasks are cleared |
 | Show / hide | Global hotkey (default `Ctrl+K`, configurable in Settings) or a click on the tray icon; launching the app again just brings up the running window (single instance) |
 | Settings | ⚙ at the top right: global hotkey, close-button behavior (minimize to taskbar / hide to tray / quit; default is minimize), jot on pause / open notes on resume, light / dark / follow system, 中文 / English, font and font size, MCP server |
-| AI agents | Optional: turn on the MCP server in Settings (off by default) and agents such as Claude Code, Codex or Copilot can create, read, update and delete tasks and notes, and upload or read files in notes; the window refreshes live. Notes an agent changed that you haven't looked at yet get an accented `≡` with a dot (remembered for the current run only). Click a `tinytd://task/<ID>` link in an agent's reply to open that task. See [MCP: let AI agents manage tasks](#mcp-let-ai-agents-manage-tasks) |
+| AI agents | Optional: turn on the MCP server in Settings (off by default) and agents such as Claude Code, Codex or Copilot can create, read, update and delete tasks and notes, keep an archive of summaries, findings and decisions, and upload or read files in notes; the window refreshes live. Notes an agent changed that you haven't looked at yet get an accented `≡` with a dot (remembered for the current run only). Click a `tinytd://task/<ID>` link in an agent's reply to open that task. See [MCP: let AI agents manage tasks](#mcp-let-ai-agents-manage-tasks) |
 | Quit | Depends on the close-button setting; right-click the tray icon → "Quit" always works |
 
 - 🕒 **Timestamps**: every task records its created time and last-modified time, plus a completed time when done, shown in small text under the task.
@@ -77,9 +77,10 @@ It contains:
 
 - `todo.txt`: active tasks, **line order is task order**
 - `done.txt`: completed tasks (appended in completion order)
+- `records.txt`: the archive: summaries, findings and decisions that are not to-dos (appended in creation order; the content of each is a note)
 - `settings.json`: UI settings (maintained by the settings panel)
 - `mcp.json`: MCP server settings including the API key (only after the MCP server has been turned on)
-- `notes/<id>.md`: task notes in Markdown (the line carries `note:<id>`); copies of the images and files in a note live in `notes/<id>/`. Deleting a task or clearing Done removes its notes too
+- `notes/<id>.md`: notes of tasks and records in Markdown (the line carries `note:<id>`); copies of the images and files in a note live in `notes/<id>/`. Deleting a task or record, or clearing Done, removes its notes too
 
 > For a portable setup, or to keep the data somewhere else (a cloud drive folder, a git repo), set the `TINYTD_DATA_DIR` environment variable to point the data directory at any folder, for example:
 > `$env:TINYTD_DATA_DIR = 'D:\sync\tinytd'`
@@ -98,6 +99,9 @@ todo.txt:
 done.txt:
 x 2026-11-25T20:15 2026-11-25T16:09 Write weekly report id:a8c5e9 spent:75 mod:2026-11-25T17:40
 
+records.txt:
+2026-11-28T11:05 Root cause of duplicate refunds +Payments id:7b2e0d note:mj0c3x1q task:91b3d7
+
 notes/mi2x8k0a.md:
 ### ⏸ 2026-11-27 18:40
 Waiting on Zhang for the /refund API doc, branch **feat/pay-cb**
@@ -113,6 +117,7 @@ Spec so far: [Refund API v2.md](mi2x8k0a/refund-api-v2.md)
 - `note:` links the task to its notes file. Notes are Markdown and are shown fully rendered (headings, nested lists, `- [ ]` task boxes, tables, quotes, horizontal rules, bold, italic, strikethrough, code, links, images); the editor edits most of it directly, edits tables and the like as source, and keeps everything else as is; other formatting is dropped when pasting from web pages and the like. Files in a note are plain relative links `[original name](<id>/<file>)`, and where the link sits is where the file card appears. On disk the file name keeps only letters and digits (e.g. `Refund API v2.md` is stored as `refund-api-v2.md`); the original name is kept in the link text, and the links also work in VS Code and similar editors. In a note, `### ⏸ time` is a pause divider, `### 🤖 time` starts a section an agent added with `append_note`, and `### ⇄ My version time` holds your version kept after a conflict
 - Completed lines start with `x <completed time>`, following the todo.txt convention
 - `+project` is the todo.txt project marker: a whitespace-separated word starting with `+` followed by a letter (CJK included). It stays in the text; the list shows it in small text under the title
+- Record lines are written like task lines (created time, title, `+tags`, `id:`, `note:`, `mod:`), plus a trailing `task:` with the ids of related tasks (comma-separated). Records and tasks share one id space, so ids never clash; a record stays when its related task is deleted
 - One gotcha: avoid ending a task's text with something shaped exactly like `mod:<timestamp>`, `doing:<timestamp>`, `spent:<number>`, `note:<id>` or `id:<id>`, since it would be parsed as a marker
 
 ### Multiple computers
@@ -132,7 +137,8 @@ tinyTD has an optional built-in [MCP](https://modelcontextprotocol.io) server, s
 - **URL**: `http://<listen address>:<port>/mcp`, by default `http://127.0.0.1:7711/mcp` (Streamable HTTP, POST only, no SSE stream)
 - **Auth**: an API key, generated the first time you turn the server on. Clients send `Authorization: Bearer <key>` (or `X-API-Key: <key>`). You can copy or regenerate it in Settings; regenerating revokes the old key immediately
 - **IP allowlist**: one IP or range (e.g. `192.168.1.0/24`) per line; requests from any other address are rejected with 403. By default only this computer (`127.0.0.1`, `::1`) is allowed. The check uses the TCP peer address and ignores `X-Forwarded-For`
-- **Tools**: `list_tasks`, `add_task`, `update_task`, `set_task_status` (start / pause), `complete_task`, `restore_task`, `delete_task`, `move_task`, `read_note` (includes the note's file list and version), `write_note` (rewrites the whole note; with the `base_version` from `read_note` it refuses to write if the note changed in the meantime), `append_note` (adds a section at the end, by default after a `🤖 time` divider, never overwriting your edits), `attach_file` (upload a file to a note as text or base64, max 20 MB; by default a link is appended to the note), `read_note_file` (read a file in a note: text comes back as text, images as images). Tasks are referred to by their stable short `id` (e.g. `3f9a1c`); forms like `tinytd:3f9a1c`, `#3f9a1c` and `tinytd://task/3f9a1c` are accepted as is
+- **Tools**: `list_tasks`, `add_task`, `update_task`, `set_task_status` (start / pause), `complete_task`, `restore_task`, `delete_task`, `move_task`, `read_note` (includes the note's file list and version), `write_note` (rewrites the whole note; with the `base_version` from `read_note` it refuses to write if the note changed in the meantime), `append_note` (adds a section at the end, by default after a `🤖 time` divider, never overwriting your edits), `attach_file` (upload a file to a note as text or base64, max 20 MB; by default a link is appended to the note), `read_note_file` (read a file in a note: text comes back as text, images as images), `archive_record` (create a record: title, Markdown content, related tasks, tags), `list_records` (search records, newest first, by words that must all appear in the title or content, related task, tag or start date; returns the summary and the best-matching line). Tasks are referred to by their stable short `id` (e.g. `3f9a1c`); forms like `tinytd:3f9a1c`, `#3f9a1c` and `tinytd://task/3f9a1c` are accepted as is
+- **Archive**: session summaries, investigation findings, decisions and their reasons, hand-offs: things already worked out are not to-dos, so agents save them with `archive_record`, and later sessions find them again with `list_records`. Record ids work like task ids: `read_note`, `write_note`, `append_note`, `attach_file` and `read_note_file` accept them to read and edit the content and files. The server tells agents to open the content with a one-sentence takeaway (used as the summary) and to search and extend an existing record on the same topic instead of creating a duplicate. Agents cannot delete records. In the app, the Archive tab lists them newest first (records an agent wrote or changed that you haven't opened are highlighted, as is the tab count); you can rename, edit and delete them, or create one from the input box; the record count in a task's small text opens the latest one. Link a record as `tinytd://record/<ID>`
 - The window refreshes as soon as an agent changes something (it waits while you are dragging or confirming a delete). If an agent rewrites the note you have open, the new content is loaded unless you have unsaved edits; in that case nothing is overwritten and a bar above the note offers "Compare", "Use theirs", "Use mine" and "Keep both" (the agent's version first, yours after a `⇄ My version` divider). Closing the note or its window without choosing keeps both
 - Files in a note are kept by their links in the text: when an agent rewrites a note with `write_note` it must keep the `![](<id>/<file>)` and `[name](<id>/<file>)` links as they are, or those files are cleaned up (the server's instructions to agents say so)
 - The server only runs while tinyTD is running. Its settings, including the API key, live in `mcp.json` in the data directory; **exclude it if the data directory is in git or a cloud drive**

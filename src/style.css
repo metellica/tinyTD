@@ -112,6 +112,8 @@ header { display: flex; align-items: center; gap: 8px; padding: 14px 14px 0; }
   font-variant-numeric: tabular-nums;
 }
 .tab.active .count { color: var(--accent); opacity: 0.75; }
+/* 归档页签：有 agent 新写 / 改过、还没看的归档 */
+.tab.fresh .count { color: var(--accent); opacity: 1; font-weight: 600; }
 
 .icon-btn {
   display: inline-flex;
@@ -192,6 +194,10 @@ header { display: flex; align-items: center; gap: 8px; padding: 14px 14px 0; }
 .projs { display: inline-flex; flex-wrap: wrap; gap: 6px; }
 .proj { color: var(--accent); opacity: 0.8; cursor: pointer; }
 .proj:hover { opacity: 1; text-decoration: underline; }
+/* 归档：关联的任务、任务上的归档条数 */
+.task-ref.gone { text-decoration: line-through; cursor: default; }
+.rec-ref { display: inline-flex; align-items: center; gap: 2px; vertical-align: top; }
+.rec-ref .i { width: 12px; height: 12px; margin-top: 2px; }
 
 /* ---------- 列表 ---------- */
 

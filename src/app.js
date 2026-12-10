@@ -3,9 +3,10 @@ const invoke = window.__TAURI__?.core?.invoke;
 
 const FILTER_KEY = 'tinytd.filter';
 const state = {
-  tab: 'todo', // 'todo' | 'done'
+  tab: 'todo', // 'todo' | 'done' | 'record'
   tasks: [],
   done: [],
+  records: [],
   filter: localStorage.getItem(FILTER_KEY) || '', // 只看某个 +项目；'' 为全部
   loaded: false,
   confirmKey: '',
@@ -22,13 +23,16 @@ const GROUPS = ['doing', 'paused', 'todo'];
 const statusOf = (t) => (t.doing ? 'doing' : t.spent != null ? 'paused' : 'todo');
 // 按行号操作时一并带上创建时间 + 文本，文件被 agent 改过、行序变了时后端据此找回同一个任务
 const ident = (t) => ({ id: t.id, created: t.created, text: t.text });
+const listOf = (scope) => (scope === 'todo' ? state.tasks : scope === 'done' ? state.done : state.records);
 
 const $ = (id) => document.getElementById(id);
 const els = {
   tabTodo: $('tab-todo'),
   tabDone: $('tab-done'),
+  tabRecord: $('tab-record'),
   countTodo: $('count-todo'),
   countDone: $('count-done'),
+  countRecord: $('count-record'),
   clear: $('btn-clear'),
   add: $('input-add'),
   projects: $('projects'),
@@ -96,6 +100,7 @@ const ICONS = {
   clip: '<path d="M20 11.5l-7.8 7.8a5 5 0 0 1-7.1-7.1l8.5-8.5a3.3 3.3 0 0 1 4.7 4.7l-8.5 8.5a1.7 1.7 0 0 1-2.4-2.4l7.8-7.8"/>',
   popout: '<path d="M14 4h6v6"/><path d="M20 4l-8 8"/><path d="M18 14v4.5a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 4 18.5v-11A1.5 1.5 0 0 1 5.5 6H10"/>',
   inbox: '<path d="M3 13h5l1.5 3h5L16 13h5"/><path d="M5.5 5h13L21 13v5a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 18v-5z"/>',
+  archive: '<rect x="3" y="4" width="18" height="5" rx="1.5"/><path d="M5 9v9.5A1.5 1.5 0 0 0 6.5 20h11a1.5 1.5 0 0 0 1.5-1.5V9"/><path d="M10 13h4"/>',
   sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.3 5.3l1.4 1.4M17.3 17.3l1.4 1.4M5.3 18.7l1.4-1.4M17.3 6.7l1.4-1.4"/>',
   eye: '<path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.8"/>',
   eyeOff: '<path d="M4 4l16 16"/><path d="M10.2 5.7A9 9 0 0 1 12 5.5c6 0 9.5 6.5 9.5 6.5a16 16 0 0 1-2.9 3.6M6.5 7.3C3.9 9 2.5 12 2.5 12S6 18.5 12 18.5a8.6 8.6 0 0 0 4.4-1.2"/><path d="M10 10a2.8 2.8 0 0 0 4 4"/>',
@@ -182,6 +187,7 @@ function allProjects() {
   const set = new Set();
   for (const t of state.tasks) t.projects.forEach((p) => set.add(p));
   for (const t of state.done) t.projects.forEach((p) => set.add(p));
+  for (const t of state.records) t.projects.forEach((p) => set.add(p));
   return [...set].sort((a, b) => a.localeCompare(b, currentLang === 'en' ? 'en' : 'zh-CN'));
 }
 
@@ -208,10 +214,12 @@ function renderProjects(projects) {
   const bar = els.projects;
   bar.hidden = projects.length === 0;
   bar.replaceChildren();
-  els.add.placeholder = state.filter ? tr('addToProject', state.filter) : tr('addPlaceholder');
+  els.add.placeholder = state.tab === 'record'
+    ? tr('addRecordPlaceholder')
+    : state.filter ? tr('addToProject', state.filter) : tr('addPlaceholder');
   els.clear.title = state.filter ? tr('clearTitleProject', state.filter) : tr('clearTitle');
   if (bar.hidden) return;
-  const source = state.tab === 'todo' ? state.tasks : state.done;
+  const source = listOf(state.tab);
   const chip = (value, label, n) => {
     const b = document.createElement('button');
     b.className = state.filter === value ? 'chip active' : 'chip';
@@ -269,9 +277,10 @@ function toast(msg, isErr = false) {
 }
 
 async function refresh() {
-  const [tasks, done] = await Promise.all([invoke('list_tasks'), invoke('list_done')]);
+  const [tasks, done, records] = await Promise.all([invoke('list_tasks'), invoke('list_done'), invoke('list_records')]);
   state.tasks = tasks;
   state.done = done;
+  state.records = records;
   state.loaded = true;
   reconcileCard();
   render();
@@ -325,23 +334,33 @@ function renderList() {
   renderProjects(projects);
   const tasks = inFilter(state.tasks);
   const done = inFilter(state.done);
+  const records = inFilter(state.records);
   const groups = Object.fromEntries(GROUPS.map((g) => [g, []]));
   for (const t of tasks) groups[statusOf(t)].push(t);
   els.countTodo.textContent = tasks.length;
   els.countDone.textContent = done.length;
+  els.countRecord.textContent = records.length;
+  els.tabRecord.classList.toggle('fresh', state.records.some((r) => fresh.has(r.note)));
   els.clear.hidden = state.tab !== 'done';
   els.stats.textContent = tr('stats', tasks.length, done.length, groups.doing.length, groups.paused.length);
   els.list.replaceChildren();
-  const items = state.tab === 'todo' ? tasks : done;
+  const items = state.tab === 'todo' ? tasks : state.tab === 'done' ? done : records;
   if (items.length === 0) {
     const f = state.filter;
     els.list.appendChild(state.tab === 'todo'
       ? emptyEl('sun', f ? tr('emptyTodoProject', f) : tr('emptyTodo'))
-      : emptyEl('inbox', f ? tr('emptyDoneProject', f) : tr('emptyDone')));
+      : state.tab === 'done'
+        ? emptyEl('inbox', f ? tr('emptyDoneProject', f) : tr('emptyDone'))
+        : emptyEl('archive', f ? tr('emptyRecordProject', f) : tr('emptyRecord')));
     return;
   }
   if (state.tab === 'done') {
     for (const t of items) els.list.appendChild(renderDone(t));
+    return;
+  }
+  if (state.tab === 'record') {
+    // 新的在前
+    for (let i = items.length - 1; i >= 0; i--) els.list.appendChild(renderRecord(items[i]));
     return;
   }
   // 按 进行中 / 已暂停 / 待办 分组显示；文件里的行序不变，回到待办时自然回到原位
@@ -398,7 +417,9 @@ function deleteBtn(scope, t) {
       closeCardOf(scope, t);
       const run = scope === 'todo'
         ? () => invoke('remove_task', ident(t))
-        : () => invoke('delete_done', ident(t));
+        : scope === 'done'
+          ? () => invoke('delete_done', ident(t))
+          : () => invoke('delete_record', { uid: t.uid });
       tryRun(run, tr('deleted'));
     } else {
       state.confirmKey = key;
@@ -437,6 +458,57 @@ function metaEl(t, withCompleted) {
     parts.push(tag);
   }
   const line = metaLine(t, withCompleted);
+  if (line) parts.push(line);
+  const recs = recordsTag(t);
+  if (recs) parts.push(recs);
+  parts.forEach((p, i) => meta.append(i ? ' · ' : '', p));
+  if (t.uid) meta.append(' ', uidTag(t));
+  return meta;
+}
+
+// 任务有关联的归档：显示条数，点击打开最新的一条
+function recordsTag(t) {
+  const recs = state.records.filter((r) => r.tasks.includes(t.uid));
+  if (!recs.length) return null;
+  const tag = document.createElement('span');
+  tag.className = 'proj rec-ref';
+  tag.title = tr('linkedRecords', recs.length);
+  tag.append(icon('archive'), String(recs.length));
+  tag.addEventListener('click', (e) => {
+    e.stopPropagation();
+    openTaskByUid(recs[recs.length - 1].uid);
+  });
+  return tag;
+}
+
+// 归档的小字：+标签、关联的任务（点击打开）、时间
+function recordMeta(t) {
+  const meta = document.createElement('div');
+  meta.className = 'meta';
+  const parts = [];
+  const projs = projectTags(t);
+  if (projs) parts.push(projs);
+  if (t.tasks.length) {
+    const wrap = document.createElement('span');
+    wrap.className = 'projs';
+    for (const uid of t.tasks) {
+      const task = state.tasks.find((x) => x.uid === uid) || state.done.find((x) => x.uid === uid);
+      const ref = document.createElement('span');
+      ref.className = task ? 'proj task-ref' : 'task-ref gone';
+      const label = task ? displayText(task) : `#${uid}`;
+      ref.textContent = label.length > 24 ? `${label.slice(0, 24)}…` : label;
+      ref.title = task ? `${tr('linkedTask')} · ${task.text}` : tr('taskGone');
+      if (task) {
+        ref.addEventListener('click', (e) => {
+          e.stopPropagation();
+          openTaskByUid(uid);
+        });
+      }
+      wrap.appendChild(ref);
+    }
+    parts.push(wrap);
+  }
+  const line = metaLine(t, false);
   if (line) parts.push(line);
   parts.forEach((p, i) => meta.append(i ? ' · ' : '', p));
   if (t.uid) meta.append(' ', uidTag(t));
@@ -484,7 +556,7 @@ function noteSum(t) {
 // 单击条目（圆圈、把手、行尾按钮、记一句的输入框以外）：打开笔记（宽窗口在右边，窄窗口铺满窗口）
 function onRowClick(row, scope, t) {
   row.addEventListener('click', (e) => {
-    if (e.composedPath().some((n) => n.matches?.('.check, .handle, .act, .proj, .uid, .jot'))) return;
+    if (e.composedPath().some((n) => n.matches?.('.check, .handle, .act, .proj, .uid, .jot, .task-ref'))) return;
     openCard(scope, t, { focus: 'none' });
   });
 }
@@ -614,6 +686,34 @@ function renderDone(t) {
   return row;
 }
 
+// 归档：总结、结论、决策，正文就是它的笔记；agent 新写或改过、还没看的带强调色标记
+function renderRecord(t) {
+  const row = document.createElement('div');
+  row.className = isCardOf('record', t) ? 'row selected' : 'row';
+  row.dataset.id = t.id;
+
+  const mark = document.createElement('span');
+  mark.className = 'done-mark';
+  mark.appendChild(icon('archive'));
+  row.appendChild(mark);
+
+  const body = document.createElement('div');
+  body.className = 'body';
+  const text = document.createElement('div');
+  text.className = 'text';
+  text.textContent = displayText(t);
+  text.title = tr('clickOpen');
+  body.appendChild(text);
+  body.appendChild(recordMeta(t));
+  if (!wide && t.note_summary) body.appendChild(noteSum(t));
+  row.appendChild(body);
+
+  if (t.has_note && fresh.has(t.note)) row.appendChild(noteMark(t));
+  row.appendChild(deleteBtn('record', t));
+  onRowClick(row, 'record', t);
+  return row;
+}
+
 /* ---------- 拖拽排序 ---------- */
 
 function markDrop(row, before) {
@@ -661,11 +761,13 @@ function setTab(tab) {
   state.tab = tab;
   els.tabTodo.classList.toggle('active', tab === 'todo');
   els.tabDone.classList.toggle('active', tab === 'done');
+  els.tabRecord.classList.toggle('active', tab === 'record');
   render();
 }
 
 els.tabTodo.addEventListener('click', () => setTab('todo'));
 els.tabDone.addEventListener('click', () => setTab('done'));
+els.tabRecord.addEventListener('click', () => setTab('record'));
 
 els.add.addEventListener('keydown', (e) => {
   if (e.key === 'Enter') {
@@ -675,6 +777,16 @@ els.add.addEventListener('keydown', (e) => {
     const typed = value.split(/\s+/).filter(isProjectWord).map((w) => w.slice(1));
     const f = state.filter;
     if (f && !typed.length) value += ` +${f}`;
+    if (state.tab === 'record') {
+      // 归档页：新建一条归档，打开它的笔记写正文
+      tryRun(() => invoke('add_record', { text: value })).then(async (r) => {
+        if (!r) return;
+        els.add.value = '';
+        await openCard('record', r, { focus: 'none' });
+        if (isCardOf('record', r)) setNoteMode('edit');
+      });
+      return;
+    }
     tryRun(() => invoke('add_task', { text: value })).then((r) => {
       if (!r) return;
       els.add.value = '';
@@ -736,7 +848,7 @@ const focusBase = () => (wide || !card ? els.list : els.paneScroll).focus({ prev
 
 // 按 id 找任务；行序变了（排序、删除）就按创建时间 + 文本找回
 function findTask(scope, ref) {
-  const list = scope === 'todo' ? state.tasks : state.done;
+  const list = listOf(scope);
   const t = list[ref.id];
   if (t && sameTask(t, ref)) return t;
   return list.find((x) => sameTask(x, ref)) || (ref.key && list.find((x) => x.note === ref.key)) || null;
@@ -752,14 +864,16 @@ function noteFromTitle() {
 
 function commitTitle() {
   const c = card;
-  if (!c || c.scope !== 'todo' || c.titleDraft == null) return;
+  if (!c || c.scope === 'done' || c.titleDraft == null) return;
   const value = c.titleDraft.trim();
   c.titleDraft = null;
   if (!value || value === c.text) return;
   const old = c.text;
   c.text = value; // 之后申请笔记编号时按新标题核对
   noteQueue = noteQueue
-    .then(() => invoke('update_task', { id: c.id, created: c.created, orig: old, text: value }))
+    .then(() => (c.scope === 'record'
+      ? invoke('rename_record', { uid: c.uid, text: value })
+      : invoke('update_task', { id: c.id, created: c.created, orig: old, text: value })))
     .then(refresh)
     .catch((e) => {
       c.text = old;
@@ -859,6 +973,7 @@ async function openCard(scope, t, { focus = 'note', stamp = false } = {}) {
     card = {
       scope,
       id: t.id,
+      uid: t.uid,
       created: t.created,
       text: t.text,
       key: t.note || null,
@@ -1247,9 +1362,9 @@ function renderPane() {
     return;
   }
   if (document.activeElement !== els.paneTitle) els.paneTitle.value = card.titleDraft ?? t.text;
-  els.paneTitle.readOnly = card.scope !== 'todo';
-  els.paneTitle.title = card.scope === 'todo' ? tr('clickEditTitle') : '';
-  els.paneMeta.replaceChildren(metaEl(t, card.scope === 'done'));
+  els.paneTitle.readOnly = card.scope === 'done';
+  els.paneTitle.title = card.scope === 'done' ? '' : tr('clickEditTitle');
+  els.paneMeta.replaceChildren(card.scope === 'record' ? recordMeta(t) : metaEl(t, card.scope === 'done'));
   syncModeUi();
 }
 
@@ -1504,7 +1619,7 @@ function moveSelection(delta) {
   const cur = rows.findIndex((r) => r.classList.contains('selected'));
   const next = rows[cur < 0 ? (delta > 0 ? 0 : rows.length - 1) : Math.min(rows.length - 1, Math.max(0, cur + delta))];
   if (!next || next.classList.contains('selected')) return;
-  const t = (state.tab === 'todo' ? state.tasks : state.done)[+next.dataset.id];
+  const t = listOf(state.tab)[+next.dataset.id];
   if (t) openCard(state.tab, t, { focus: 'none' });
 }
 
@@ -1543,14 +1658,15 @@ els.paneTitle.addEventListener('keydown', (e) => {
 });
 els.paneTitle.addEventListener('blur', () => commitTitle());
 
-/* ---------- tinytd://task/<id> 链接：定位到任务并打开它的笔记 ---------- */
+/* ---------- tinytd://task/<id>、tinytd://record/<id> 链接：定位到任务 / 归档并打开它的笔记 ---------- */
 
 async function openTaskByUid(uid) {
   const find = () => {
-    const t = state.tasks.find((x) => x.uid === uid);
-    if (t) return ['todo', t];
-    const d = state.done.find((x) => x.uid === uid);
-    return d ? ['done', d] : null;
+    for (const scope of ['todo', 'done', 'record']) {
+      const t = listOf(scope).find((x) => x.uid === uid);
+      if (t) return [scope, t];
+    }
+    return null;
   };
   await noteQueue;
   await refresh().catch(() => {});

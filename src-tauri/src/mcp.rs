@@ -46,7 +46,15 @@ To add to a note, prefer append_note (it adds a dated section at the end and nev
 when you do rewrite it with write_note, pass the `version` you got from read_note as `base_version`, \
 so the write fails instead of overwriting changes the user made in the meantime. \
 Use attach_file to add a file (text or base64) and read_note_file to read one listed in read_note's `files`. \
-When you mention a task to the user, you can link it as tinytd://task/<id>: clicking the link opens the task in tinyTD.";
+When you mention a task to the user, you can link it as tinytd://task/<id>: clicking the link opens the task in tinyTD. \
+\n\nRecords (the archive) keep finished knowledge that is not a to-do: the summary of a work session, the findings of an \
+investigation, a decision and its reasons, a hand-off, release notes. Put those in a record with archive_record; \
+use append_note for progress on a task and add_task for things still to be done. \
+Start a record's content with a one-sentence takeaway: it is the summary list_records shows. \
+Before archiving, search list_records for a record on the same topic and extend it (append_note / write_note) instead of creating a duplicate. \
+Before starting work, search list_records (query, task_id or tag) to reuse what earlier sessions found. \
+Records have ids like tasks; read_note, write_note, append_note, attach_file and read_note_file accept them. \
+Link a record as tinytd://record/<id>.";
 
 // ---------- 配置 ----------
 
@@ -499,12 +507,18 @@ const TOOL_NAMES: &[&str] = &[
     "append_note",
     "attach_file",
     "read_note_file",
+    "archive_record",
+    "list_records",
 ];
 
 fn tool_defs() -> Value {
     let id = json!({
         "type": "string",
         "description": "Task id, e.g. a3f9c2, from list_tasks. The user refers to tasks as tinytd:a3f9c2 (or #a3f9c2); those forms are accepted as is."
+    });
+    let note_id = json!({
+        "type": "string",
+        "description": "Task id (from list_tasks) or record id (from list_records), e.g. a3f9c2; tinytd:a3f9c2 and #a3f9c2 are accepted as is."
     });
     let obj = |props: Value, required: &[&str]| json!({ "type": "object", "properties": props, "required": required });
     let write = |read_only: bool, destructive: bool| {
@@ -576,16 +590,16 @@ fn tool_defs() -> Value {
         {
             "name": "read_note",
             "title": "Read note",
-            "description": "Read the Markdown note of a to-do or completed task (empty if none), plus the files stored with it (`files`: file paths and sizes in bytes, as linked in the note) and its `version` (pass it to write_note as base_version).",
-            "inputSchema": obj(json!({ "id": id }), &["id"]),
+            "description": "Read the Markdown note of a to-do or completed task, or the content of a record (empty if none), plus the files stored with it (`files`: file paths and sizes in bytes, as linked in the note) and its `version` (pass it to write_note as base_version).",
+            "inputSchema": obj(json!({ "id": note_id }), &["id"]),
             "annotations": write(true, false)
         },
         {
             "name": "write_note",
             "title": "Write note",
-            "description": "Replace the whole Markdown note of a task (read it first to keep existing content; to just add something, use append_note). Supports headings, nested lists, task lists `- [ ]`, tables, quotes, bold, italic, strikethrough, code, links, images `![](<key>/<file>)` and file links `[name](<key>/<file>)`; keep the existing file and image links where they are, files no longer linked are deleted. Empty content deletes the note. Pass base_version (from read_note) to fail instead of overwriting changes made since you read it.",
+            "description": "Replace the whole Markdown note of a task or the content of a record (read it first to keep existing content; to just add something, use append_note). Supports headings, nested lists, task lists `- [ ]`, tables, quotes, bold, italic, strikethrough, code, links, images `![](<key>/<file>)` and file links `[name](<key>/<file>)`; keep the existing file and image links where they are, files no longer linked are deleted. Empty content deletes the note. Pass base_version (from read_note) to fail instead of overwriting changes made since you read it.",
             "inputSchema": obj(json!({
-                "id": id,
+                "id": note_id,
                 "content": { "type": "string" },
                 "base_version": { "type": "string", "description": "The `version` returned by read_note; the write fails if the note changed since then" }
             }), &["id", "content"]),
@@ -594,9 +608,9 @@ fn tool_defs() -> Value {
         {
             "name": "append_note",
             "title": "Append to note",
-            "description": "Add Markdown to the end of a task's note (creating the note if needed) without touching the existing content. By default the text is preceded by a `### 🤖 <date time>` divider so the user can see what you added and when.",
+            "description": "Add Markdown to the end of a task's note or a record (creating the note if needed) without touching the existing content. By default the text is preceded by a `### 🤖 <date time>` divider so the user can see what you added and when.",
             "inputSchema": obj(json!({
-                "id": id,
+                "id": note_id,
                 "content": { "type": "string", "description": "Markdown to append" },
                 "stamp": { "type": "boolean", "description": "Precede it with a dated divider (default true)" }
             }), &["id", "content"]),
@@ -605,9 +619,9 @@ fn tool_defs() -> Value {
         {
             "name": "attach_file",
             "title": "Attach file to note",
-            "description": "Store a copy of a file (a Markdown doc, log, screenshot, PDF ...) with the task's note, max 20 MB. Pass `text` for text files or `base64` for binary ones. By default a link to it is appended to the end of the note; set append=false and put the returned `markdown` where it belongs with write_note instead.",
+            "description": "Store a copy of a file (a Markdown doc, log, screenshot, PDF ...) with the note of a task or record, max 20 MB. Pass `text` for text files or `base64` for binary ones. By default a link to it is appended to the end of the note; set append=false and put the returned `markdown` where it belongs with write_note instead.",
             "inputSchema": obj(json!({
-                "id": id,
+                "id": note_id,
                 "name": { "type": "string", "description": "Original file name with extension, e.g. design.md or crash.png; shown in the note" },
                 "text": { "type": "string", "description": "File content as UTF-8 text" },
                 "base64": { "type": "string", "description": "File content, base64-encoded" },
@@ -618,11 +632,36 @@ fn tool_defs() -> Value {
         {
             "name": "read_note_file",
             "title": "Read note file",
-            "description": "Read a file stored with a task's note: text files are returned as text (first 1 MB), images (up to 5 MB) as image content; other binary files only report their size.",
+            "description": "Read a file stored with the note of a task or record: text files are returned as text (first 1 MB), images (up to 5 MB) as image content; other binary files only report their size.",
             "inputSchema": obj(json!({
-                "id": id,
+                "id": note_id,
                 "file": { "type": "string", "description": "File path from read_note's `files` or the note link, e.g. mi2x8k0a/design.md" }
             }), &["id", "file"]),
+            "annotations": write(true, false)
+        },
+        {
+            "name": "archive_record",
+            "title": "Archive a record",
+            "description": "Save finished knowledge that is not a to-do as a record in the user's archive: a work-session summary, investigation findings, a decision and its reasons, a hand-off. Search list_records first and extend an existing record on the same topic (append_note / write_note) rather than creating a duplicate. Returns the record id, usable with read_note, write_note, append_note, attach_file and read_note_file.",
+            "inputSchema": obj(json!({
+                "title": { "type": "string", "description": "Short one-line title, e.g. Payment callback: root cause of duplicate refunds" },
+                "content": { "type": "string", "description": "Markdown. Start with a one-sentence takeaway (shown as the summary in list_records), then the details: context, what was done, conclusions and reasons, open questions, links." },
+                "task_ids": { "type": "array", "items": { "type": "string" }, "description": "Ids of related to-do or completed tasks" },
+                "tags": { "type": "array", "items": { "type": "string" }, "description": "Tags, e.g. [\"Work\", \"payments\"]; added to the title as +tag like task projects" }
+            }), &["title", "content"]),
+            "annotations": write(false, false)
+        },
+        {
+            "name": "list_records",
+            "title": "Search records",
+            "description": "Search the user's archive of records (summaries, findings, decisions), newest first. Returns ids, titles, tags, related task ids, dates and a one-line summary (plus a matching line for a query); read the full content with read_note.",
+            "inputSchema": obj(json!({
+                "query": { "type": "string", "description": "Words that must all appear in the title or content (case-insensitive)" },
+                "task_id": { "type": "string", "description": "Only records related to this task" },
+                "tag": { "type": "string", "description": "Only records tagged +tag (with or without the +)" },
+                "since": { "type": "string", "description": "Only records created on or after this date, e.g. 2026-12-01" },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "Max records to return (default 20)" }
+            }), &[]),
             "annotations": write(true, false)
         }
     ])
@@ -697,6 +736,110 @@ fn find_any(dir: &Path, id: &str) -> R<(bool, usize, Option<String>)> {
         return Ok((false, t.id, t.note));
     }
     find_done(dir, id).map(|t| (true, t.id, t.note))
+}
+
+/// 笔记的主人：任务（是否已完成, 行号）或归档（行号）
+enum Owner {
+    Task(bool, usize),
+    Record(usize),
+}
+
+/// 按 ID 在任务和归档里找笔记 -> (主人, 笔记编号)
+fn find_owner(dir: &Path, id: &str) -> R<(Owner, Option<String>)> {
+    if let Ok((done, line, key)) = find_any(dir, id) {
+        return Ok((Owner::Task(done, line), key));
+    }
+    let id = normalize_task_id(id);
+    match load_records(dir).into_iter().find(|r| r.uid == id) {
+        Some(r) => Ok((Owner::Record(r.id), r.note)),
+        None => Err(format!(
+            "Task or record not found: {id}. Call list_tasks (with include_done) or list_records to see current ids."
+        )),
+    }
+}
+
+/// 笔记编号；还没有就分配一个
+fn owner_key(dir: &Path, owner: &Owner, key: Option<String>) -> R<String> {
+    match (key, owner) {
+        (Some(k), _) => Ok(k),
+        (None, Owner::Task(done, line)) => note_key_at(dir, *done, *line),
+        (None, Owner::Record(line)) => record_note_key_at(dir, *line),
+    }
+}
+
+fn record_json(r: &Record) -> Value {
+    let mut v = json!({
+        "id": r.uid,
+        "title": r.text,
+        "tags": r.projects,
+        "tasks": r.tasks,
+        "created": r.created,
+        "summary": r.note_summary,
+    });
+    if let Some(m) = &r.modified {
+        v["modified"] = json!(m);
+    }
+    v
+}
+
+/// 字符串数组参数；没给时为空
+fn arg_list(args: &Map<String, Value>, k: &str) -> R<Vec<String>> {
+    match args.get(k) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|v| v.as_str().map(str::to_string).ok_or_else(|| format!("Invalid argument: {k} must be a list of strings")))
+            .collect(),
+        Some(_) => Err(format!("Invalid argument: {k} must be a list of strings")),
+    }
+}
+
+/// 标题里补上 `+tag`（已有的不重复加）
+fn with_tags(mut title: String, tags: &[String]) -> R<String> {
+    for tag in tags {
+        let p = tag.trim().trim_start_matches('+');
+        if p.is_empty() {
+            continue;
+        }
+        if projects_of(&format!("+{p}")) != [p.to_string()] {
+            return Err(format!("Invalid tag: {p}"));
+        }
+        if !projects_of(&title).iter().any(|x| x == p) {
+            title = format!("{title} +{p}");
+        }
+    }
+    Ok(title)
+}
+
+/// 规整并核对关联的任务 ID（须是现有的待办或已完成任务），去重
+fn task_refs(dir: &Path, ids: &[String]) -> R<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in ids {
+        let id = normalize_task_id(raw);
+        find_any(dir, &id)?;
+        if !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    Ok(out)
+}
+
+/// 正文里含查询词最多的一行（同样多取靠前的；去掉 Markdown 标记，截短），给 agent 判断是否值得读全文
+fn match_line(content: &str, terms: &[String]) -> Option<String> {
+    let mut best: Option<(usize, &str)> = None;
+    for l in content.lines() {
+        let lower = l.to_lowercase();
+        let n = terms.iter().filter(|t| lower.contains(t.as_str())).count();
+        if n > 0 && best.map_or(true, |(b, _)| n > b) {
+            best = Some((n, l));
+        }
+    }
+    let text = plain_md(best?.1);
+    let mut out: String = text.chars().take(200).collect();
+    if text.chars().count() > 200 {
+        out.push('…');
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 fn arg_str<'a>(args: &'a Map<String, Value>, k: &str) -> R<&'a str> {
@@ -865,7 +1008,7 @@ fn run_tool(dir: &Path, name: &str, args: &Map<String, Value>) -> R<(Value, Effe
         }
         "read_note" => {
             let id = normalize_task_id(arg_str(args, "id")?);
-            let (_, _, key) = find_any(dir, &id)?;
+            let (_, key) = find_owner(dir, &id)?;
             let (note, files) = match key {
                 Some(k) => (read_note_at(dir, &k)?, files_json(dir, &k)),
                 None => (String::new(), Vec::new()),
@@ -877,17 +1020,14 @@ fn run_tool(dir: &Path, name: &str, args: &Map<String, Value>) -> R<(Value, Effe
             let id = normalize_task_id(arg_str(args, "id")?);
             let content = arg_str(args, "content")?;
             let base = args.get("base_version").and_then(Value::as_str);
-            let (done, line, key) = find_any(dir, &id)?;
+            let (owner, key) = find_owner(dir, &id)?;
             if key.is_none() && content.trim().is_empty() {
                 return Ok((json!({ "id": id, "has_note": false, "version": "" }), Effects::default()));
             }
             if key.is_none() && base.is_some_and(|b| !b.is_empty()) {
                 return Err(NOTE_CHANGED.into());
             }
-            let key = match key {
-                Some(k) => k,
-                None => note_key_at(dir, done, line)?,
-            };
+            let key = owner_key(dir, &owner, key)?;
             let (_, version) = write_note_at(dir, &key, content, false, base).map_err(|e| {
                 if e == NOTE_CONFLICT { NOTE_CHANGED.to_string() } else { e }
             })?;
@@ -901,11 +1041,8 @@ fn run_tool(dir: &Path, name: &str, args: &Map<String, Value>) -> R<(Value, Effe
                 return Err("Nothing to append: content is empty".into());
             }
             let stamp = args.get("stamp").and_then(Value::as_bool).unwrap_or(true);
-            let (done, line, key) = find_any(dir, &id)?;
-            let key = match key {
-                Some(k) => k,
-                None => note_key_at(dir, done, line)?,
-            };
+            let (owner, key) = find_owner(dir, &id)?;
+            let key = owner_key(dir, &owner, key)?;
             let version = append_note_at(dir, &key, content, stamp)?;
             let fx = Effects { changed: true, notes: vec![key], ..Effects::default() };
             Ok((json!({ "id": id, "version": version }), fx))
@@ -921,11 +1058,8 @@ fn run_tool(dir: &Path, name: &str, args: &Map<String, Value>) -> R<(Value, Effe
             if bytes.len() > MCP_FILE_MAX {
                 return Err("File too large (max 20 MB)".into());
             }
-            let (done, line, key) = find_any(dir, &id)?;
-            let key = match key {
-                Some(k) => k,
-                None => note_key_at(dir, done, line)?,
-            };
+            let (owner, key) = find_owner(dir, &id)?;
+            let key = owner_key(dir, &owner, key)?;
             let rel = save_note_file_at(dir, &key, name, &bytes)?;
             let markdown = file_link(name, &rel);
             let append = args.get("append").and_then(Value::as_bool).unwrap_or(true);
@@ -940,13 +1074,13 @@ fn run_tool(dir: &Path, name: &str, args: &Map<String, Value>) -> R<(Value, Effe
         }
         "read_note_file" => {
             let id = normalize_task_id(arg_str(args, "id")?);
-            let (_, _, key) = find_any(dir, &id)?;
+            let (_, key) = find_owner(dir, &id)?;
             let file = arg_str(args, "file")?.trim();
             // 也接受整条 Markdown 链接，如 [design.md](mi2x8k0a/design.md)
             let file = file.rsplit_once('(').map_or(file, |(_, r)| r.trim_end_matches(')'));
             let name = file.rsplit('/').next().unwrap_or_default();
-            let key = key.ok_or_else(|| format!("Task {id} has no note"))?;
-            let missing = || format!("File not found in this task's note: {file}. Call read_note to see its files.");
+            let key = key.ok_or_else(|| format!("{id} has no note"))?;
+            let missing = || format!("File not found in this note: {file}. Call read_note to see its files.");
             if file.contains('/') && file.rsplit_once('/').map(|(k, _)| k) != Some(key.as_str()) {
                 return Err(missing());
             }
@@ -971,6 +1105,65 @@ fn run_tool(dir: &Path, name: &str, args: &Map<String, Value>) -> R<(Value, Effe
                 }
             }
             Ok((out, Effects::default()))
+        }
+        "archive_record" => {
+            let content = arg_str(args, "content")?;
+            if content.trim().is_empty() {
+                return Err("content is empty: put the summary in content".into());
+            }
+            let title = with_tags(clean_text(arg_str(args, "title")?)?, &arg_list(args, "tags")?)?;
+            let tasks = task_refs(dir, &arg_list(args, "task_ids")?)?;
+            let r = add_record_at(dir, &title, content, &tasks)?;
+            let version = note_version(&read_note_at(dir, r.note.as_deref().unwrap_or_default())?);
+            let fx = Effects { changed: true, notes: r.note.clone().into_iter().collect(), ..Effects::default() };
+            Ok((json!({ "record": record_json(&r), "version": version, "link": format!("tinytd://record/{}", r.uid) }), fx))
+        }
+        "list_records" => {
+            let terms: Vec<String> = args
+                .get("query")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .split_whitespace()
+                .map(str::to_lowercase)
+                .collect();
+            let task = args.get("task_id").and_then(Value::as_str).map(normalize_task_id).filter(|t| !t.is_empty());
+            let tag = args
+                .get("tag")
+                .and_then(Value::as_str)
+                .map(|p| p.trim().trim_start_matches('+'))
+                .filter(|p| !p.is_empty());
+            let since = args.get("since").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+            if since.is_some_and(|s| !looks_like_ts(s)) {
+                return Err("since must be a date like 2026-12-01".into());
+            }
+            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20).clamp(1, 100) as usize;
+            let mut found: Vec<Value> = Vec::new();
+            let mut total = 0;
+            for r in load_records(dir).iter().rev() {
+                if task.as_ref().is_some_and(|t| !r.tasks.contains(t))
+                    || tag.is_some_and(|p| !r.projects.iter().any(|x| x == p))
+                    || since.is_some_and(|s| r.created.as_str() < s)
+                {
+                    continue;
+                }
+                let content = match (&r.note, terms.is_empty()) {
+                    (Some(k), false) => read_note_at(dir, k)?,
+                    _ => String::new(),
+                };
+                let hay = format!("{}\n{}", r.text, content).to_lowercase();
+                if !terms.iter().all(|t| hay.contains(t.as_str())) {
+                    continue;
+                }
+                total += 1;
+                if found.len() < limit {
+                    let mut v = record_json(r);
+                    if let Some(m) = match_line(&content, &terms) {
+                        v["match"] = json!(m);
+                    }
+                    found.push(v);
+                }
+            }
+            Ok((json!({ "records": found, "total": total }), Effects::default()))
         }
         _ => Err(format!("Unknown tool: {name}")),
     }
@@ -1150,6 +1343,66 @@ mod tests {
         let n2 = ok(&ctx, "read_note", json!({ "id": id2 }));
         assert!(n2["note"].as_str().unwrap().starts_with("[log.txt]("));
         assert_eq!(n2["files"][0]["size"], 2);
+        let _ = fs::remove_dir_all(&ctx.dir);
+    }
+
+    #[test]
+    fn records_via_tools() {
+        let ctx = test_ctx("records");
+        let task = ok(&ctx, "add_task", json!({ "text": "pay callback" }))["task"]["id"].as_str().unwrap().to_string();
+        let a = ok(&ctx, "archive_record", json!({
+            "title": "Refund\nroot cause",
+            "content": "Duplicate refunds come from retried callbacks.\n\n## Details\n- idempotency key missing",
+            "task_ids": [format!("tinytd:{task}")],
+            "tags": ["+payments", "Work"]
+        }));
+        let rec = a["record"].clone();
+        let rid = rec["id"].as_str().unwrap().to_string();
+        assert_ne!(rid, task, "归档与任务共用 ID 空间，不会重复");
+        assert_eq!(rec["title"], "Refund root cause +payments +Work");
+        assert_eq!(rec["tasks"], json!([task]));
+        assert_eq!(rec["summary"], "Duplicate refunds come from retried callbacks.");
+        assert_eq!(a["link"], format!("tinytd://record/{rid}"));
+        assert!(load_tasks(&ctx.dir).iter().all(|t| t.uid != rid), "归档不进待办");
+
+        for bad in [
+            json!({ "title": "x", "content": "  " }),
+            json!({ "title": "x", "content": "y", "task_ids": ["000000"] }),
+            json!({ "title": "x", "content": "y", "tags": ["5%"] }),
+        ] {
+            assert_eq!(call(&ctx, "archive_record", bad.clone())["isError"], true, "{bad}");
+        }
+        ok(&ctx, "archive_record", json!({ "title": "Weekly sync", "content": "Nothing about refunds." }));
+
+        // 笔记工具都认归档 ID
+        let link = format!("tinytd://record/{rid}");
+        let read = ok(&ctx, "read_note", json!({ "id": link }));
+        assert!(read["note"].as_str().unwrap().contains("idempotency key"));
+        assert_eq!(read["version"], a["version"]);
+        ok(&ctx, "append_note", json!({ "id": rid, "content": "Fixed in PR 42", "stamp": false }));
+        ok(&ctx, "attach_file", json!({ "id": rid, "name": "trace.log", "text": "boom" }));
+        let note = ok(&ctx, "read_note", json!({ "id": rid }));
+        let file = note["files"][0]["file"].as_str().unwrap().to_string();
+        assert_eq!(ok(&ctx, "read_note_file", json!({ "id": rid, "file": file }))["text"], "boom");
+
+        let all = ok(&ctx, "list_records", json!({}));
+        assert_eq!(all["total"], 2);
+        assert_eq!(all["records"][0]["title"], "Weekly sync", "新的在前");
+        let q = ok(&ctx, "list_records", json!({ "query": "IDEMPOTENCY refund" }));
+        assert_eq!(q["total"], 1, "所有词都要出现（标题或正文，不分大小写）");
+        let q = ok(&ctx, "list_records", json!({ "query": "missing idempotency" }));
+        assert_eq!(q["records"][0]["match"], "idempotency key missing", "返回含查询词最多的一行");
+        assert_eq!(ok(&ctx, "list_records", json!({ "query": "PR 42" }))["total"], 1, "追加的内容也能搜到");
+        assert_eq!(ok(&ctx, "list_records", json!({ "task_id": format!("#{task}") }))["total"], 1);
+        assert_eq!(ok(&ctx, "list_records", json!({ "tag": "+payments" }))["total"], 1);
+        assert_eq!(ok(&ctx, "list_records", json!({ "since": "2999-01-01" }))["total"], 0);
+        assert_eq!(ok(&ctx, "list_records", json!({ "limit": 1 }))["records"].as_array().unwrap().len(), 1);
+        assert_eq!(call(&ctx, "list_records", json!({ "since": "last week" }))["isError"], true);
+
+        // agent 删不了归档；任务删了归档还在
+        assert_eq!(call(&ctx, "delete_task", json!({ "id": rid }))["isError"], true);
+        ok(&ctx, "delete_task", json!({ "id": task }));
+        assert_eq!(ok(&ctx, "list_records", json!({ "query": "idempotency" }))["records"][0]["id"], rid.as_str());
         let _ = fs::remove_dir_all(&ctx.dir);
     }
 
