@@ -9,16 +9,19 @@ A minimal task notepad for fast-paced AI workflows: open it, type, press Enter. 
 <table>
   <tr>
     <td width="33%"><img src="docs/screenshots/en-list.png" alt="Task list"></td>
-    <td width="33%"><img src="docs/screenshots/en-card.png" alt="Expanded task with notes"></td>
+    <td width="33%"><img src="docs/screenshots/en-archive.png" alt="Archive"></td>
     <td width="33%"><img src="docs/screenshots/en-done-dark.png" alt="Done list (dark)"></td>
   </tr>
   <tr>
     <td>The task in progress is pinned with a live timer, paused time accumulates, filter by <code>+project</code> in one click</td>
-    <td>Click a task to expand it in place: edit the title and write notes; pausing inserts a divider</td>
+    <td>Archive: summaries, findings and decisions that aren't to-dos, mostly written by agents over MCP</td>
     <td>The done list records the actual time spent; dark mode included</td>
   </tr>
   <tr>
-    <td colspan="3"><img src="docs/screenshots/en-note-window.png" alt="Note window"><br>Note window: code blocks and screenshots, keep it next to your IDE</td>
+    <td colspan="3"><img src="docs/screenshots/en-wide.png" alt="Wide layout: tasks on the left, notes on the right"><br>Wide layout: tasks on the left, the note on the right with an outline, task boxes you can tick, code blocks, tables and file cards</td>
+  </tr>
+  <tr>
+    <td colspan="3"><img src="docs/screenshots/en-note-window.png" alt="Note window" width="60%"><br>Note window: put it next to your IDE; pause dividers, code blocks and files live here too</td>
   </tr>
 </table>
 
@@ -44,7 +47,8 @@ Grab the installer for your platform from the [Releases](https://github.com/mete
 | Action | How |
 | --- | --- |
 | Add a task | Type in the top input box, press `Enter` |
-| Projects | Optional: put `+project` anywhere in the text (e.g. `Book hotel +JapanTrip`). Once any task has one, a filter bar (All / +Work / +JapanTrip …) appears under the input box; the selected filter is remembered. While filtering, new tasks without a `+project` are added to the current one. Click a task's `+project` to filter by it. `+1`, `+5%`, `C++` and the like are not projects |
+| Projects | Optional: put `+project` anywhere in the text (e.g. `Book hotel +JapanTrip`). Once any task has one, a filter bar (All / +Work / +JapanTrip …) appears under the input box; the selected filter is remembered. While filtering, new tasks without a `+project` are added to the current one. Click a task's `+project` to filter by it. When there are too many projects for one row, the bar fades at the edges and a ▾ button at the end opens an "All projects" list you can search. `+1`, `+5%`, `C++` and the like are not projects |
+| Archive | The "Archive" tab holds things already worked out that aren't to-dos: summaries, findings, decisions and their reasons. Agents mostly write and search them over MCP (see below); you can also browse them newest first, rename, edit and delete them, or type a title in the input box, press `Enter` and write one yourself. The archive filters by `+project` too and shows the related tasks; the record count in a task's small text opens the latest one |
 | Start / pause | Click the circle at the start of the row: ○ to do → ◉ in progress (highlighted, pinned to the top, live timer) → ⏸ paused (time accumulates) → click again to resume |
 | Complete | `Shift` + click the circle; the task moves to "Done" with the actual time spent. Hold `Shift` while hovering the circle to preview ✓ |
 | Edit / notes | Click a task (anywhere except the circle and row buttons) to open its notes, styled like the note window; the window size never changes. In a narrow window the note covers the list: click `← Tasks` at the top, press `Esc` or click `✕` to go back. In a wide window the note shows on the right of the list. Edit the big title at the top directly (`Enter` jumps to the notes, the modified time is recorded). A note with content is first shown as fully rendered Markdown (nested lists, `- [ ]` task boxes you can tick right there, tables, quotes); double-click, press `E` or click ✎ to edit, `Esc` to go back to reading. Editing is rich text, paste or drop screenshots and files, auto-saved; `Tab` / `Shift+Tab` indent list items, and what the editor can't represent (such as tables) is edited as source and saved back unchanged. In a wide window `↑` / `↓` switch tasks; the "Outline" on the right lists headings and dividers (click to jump), "Latest section only" and the note's files; drag the divider to resize, double-click to reset. Tasks with notes show a faint `≡` mark; in a narrow window the note's first line shows under the title and hovering `≡` previews the note |
@@ -247,6 +251,7 @@ Observed on the same machine: an unsigned exe can write to `D:\` but every write
 ## Design choices
 
 - **Not included**: reminders / notifications, priorities, due dates, or a project manager (no project settings, colors or nesting). In fast-paced work you need a place to jot something down in two seconds, not yet another planner.
-- **No sync**: no account, no cloud server, no mobile app. It's a work notepad for one computer and the data is local text files; to move between computers, use a cloud drive or git, see [Multiple computers](#multiple-computers).- **Included**: instant input, drag-to-reorder, edit timestamps, a reviewable and restorable done list, optional todo.txt `+project` markers to separate work / life / a trip without adding a step to input, and plain text you can move anywhere.
+- **No sync**: no account, no cloud server, no mobile app. It's a work notepad for one computer and the data is local text files; to move between computers, use a cloud drive or git, see [Multiple computers](#multiple-computers).
+- **Included**: instant input, drag-to-reorder, edit timestamps, a reviewable and restorable done list, optional todo.txt `+project` markers to separate work / life / a trip without adding a step to input, and plain text you can move anywhere.
 
 License: MIT
