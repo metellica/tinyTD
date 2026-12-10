@@ -27,7 +27,17 @@
       <input id="input-add" data-i18n-placeholder="addPlaceholder" autocomplete="off" spellcheck="false" maxlength="300" />
     </div>
 
-    <nav id="projects" class="projects" hidden></nav>
+    <!-- +项目 筛选条：放不下时两端渐隐，末尾出现「全部项目」下拉 -->
+    <div id="proj-bar" class="proj-bar" hidden>
+      <nav id="projects" class="projects"></nav>
+      <button id="btn-proj-more" class="proj-more" type="button" data-i18n-title="moreProjects" aria-haspopup="listbox" aria-expanded="false" hidden>
+        <svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9.5l6 6 6-6"/></svg>
+      </button>
+      <div id="proj-menu" class="proj-menu" hidden>
+        <input id="proj-find" class="proj-find" data-i18n-placeholder="findProject" autocomplete="off" spellcheck="false" maxlength="60" />
+        <div id="proj-items" class="proj-items" role="listbox" tabindex="-1"></div>
+      </div>
+    </div>
 
     <main id="list" tabindex="0"></main>
 

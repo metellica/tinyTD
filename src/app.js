@@ -36,6 +36,11 @@ const els = {
   clear: $('btn-clear'),
   add: $('input-add'),
   projects: $('projects'),
+  projBar: $('proj-bar'),
+  projMore: $('btn-proj-more'),
+  projMenu: $('proj-menu'),
+  projFind: $('proj-find'),
+  projItems: $('proj-items'),
   list: $('list'),
   stats: $('stats'),
   dir: $('btn-dir'),
@@ -212,13 +217,13 @@ function setFilter(p) {
 // 筛选条：有 +项目 时才出现
 function renderProjects(projects) {
   const bar = els.projects;
-  bar.hidden = projects.length === 0;
+  els.projBar.hidden = projects.length === 0;
   bar.replaceChildren();
   els.add.placeholder = state.tab === 'record'
     ? tr('addRecordPlaceholder')
     : state.filter ? tr('addToProject', state.filter) : tr('addPlaceholder');
   els.clear.title = state.filter ? tr('clearTitleProject', state.filter) : tr('clearTitle');
-  if (bar.hidden) return;
+  if (els.projBar.hidden) return closeProjMenu(false);
   const source = listOf(state.tab);
   const chip = (value, label, n) => {
     const b = document.createElement('button');
@@ -237,7 +242,17 @@ function renderProjects(projects) {
   };
   bar.appendChild(chip('', tr('allProjects'), 0));
   for (const p of projects) bar.appendChild(chip(p, `+${p}`, source.filter((t) => t.projects.includes(p)).length));
-  bar.querySelector('.active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  updateProjOverflow();
+  // 选中的项目滚进可见区，并避开两端渐隐
+  const a = bar.querySelector('.active');
+  if (a) {
+    const r = a.getBoundingClientRect();
+    const br = bar.getBoundingClientRect();
+    const pad = bar.classList.contains('fade-l') || bar.classList.contains('fade-r') ? 28 : 0;
+    if (r.left < br.left + pad) bar.scrollLeft -= br.left + pad - r.left;
+    else if (r.right > br.right - pad) bar.scrollLeft += r.right - (br.right - pad);
+  }
+  if (!els.projMenu.hidden) renderProjMenu();
 }
 
 // 竖向滚轮横向滚动筛选条
@@ -246,6 +261,123 @@ els.projects.addEventListener('wheel', (e) => {
   e.preventDefault();
   els.projects.scrollLeft += e.deltaY;
 }, { passive: false });
+
+// 放不下时：两端渐隐提示还有，末尾出现下拉按钮（下拉开着时按钮保留，好再点一下收起）
+function updateProjOverflow() {
+  const bar = els.projects;
+  const over = bar.scrollWidth > bar.clientWidth + 1;
+  els.projMore.hidden = !over && els.projMenu.hidden;
+  bar.classList.toggle('fade-l', over && bar.scrollLeft > 1);
+  bar.classList.toggle('fade-r', over && bar.scrollLeft + bar.clientWidth < bar.scrollWidth - 1);
+}
+els.projects.addEventListener('scroll', updateProjOverflow, { passive: true });
+new ResizeObserver(updateProjOverflow).observe(els.projects);
+
+/* 全部项目下拉：项目多、窗口窄时一眼看全，可搜索、可键盘选 */
+let projHl = 0;
+let projShown = []; // 下拉里当前列出的项目值（'' 为全部）
+const PROJ_FIND_MIN = 7; // 项目数达到这么多才显示搜索框
+
+function renderProjMenu() {
+  const projects = allProjects();
+  const source = listOf(state.tab);
+  els.projFind.hidden = projects.length < PROJ_FIND_MIN;
+  const q = els.projFind.hidden ? '' : els.projFind.value.trim().replace(/^\+/, '').toLowerCase();
+  projShown = (q ? [] : ['']).concat(projects.filter((p) => p.toLowerCase().includes(q)));
+  projHl = Math.min(Math.max(projHl, 0), projShown.length - 1);
+  els.projItems.replaceChildren();
+  if (!projShown.length) {
+    const none = document.createElement('div');
+    none.className = 'proj-none';
+    none.textContent = tr('noProjectMatch');
+    els.projItems.appendChild(none);
+    return;
+  }
+  projShown.forEach((p, i) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.tabIndex = -1;
+    b.setAttribute('role', 'option');
+    b.setAttribute('aria-selected', String(state.filter === p));
+    b.className = 'proj-item' + (state.filter === p ? ' active' : '') + (i === projHl ? ' hl' : '');
+    b.innerHTML = state.filter === p
+      ? '<svg class="tick" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>'
+      : '<span class="tick"></span>';
+    const name = document.createElement('span');
+    name.className = 'name';
+    name.textContent = p ? `+${p}` : tr('allProjects');
+    name.title = name.textContent;
+    b.appendChild(name);
+    const n = p ? source.filter((t) => t.projects.includes(p)).length : source.length;
+    if (n) {
+      const c = document.createElement('span');
+      c.className = 'count';
+      c.textContent = n;
+      b.appendChild(c);
+    }
+    b.addEventListener('mousemove', () => i !== projHl && setProjHl(i, false));
+    b.addEventListener('click', () => pickProj(p));
+    els.projItems.appendChild(b);
+  });
+}
+
+function setProjHl(i, scroll = true) {
+  projHl = i;
+  const items = els.projItems.querySelectorAll('.proj-item');
+  items.forEach((b, j) => b.classList.toggle('hl', j === i));
+  if (scroll) items[i]?.scrollIntoView({ block: 'nearest' });
+}
+
+function openProjMenu() {
+  els.projFind.value = '';
+  projHl = 0;
+  els.projMenu.hidden = false;
+  els.projMore.setAttribute('aria-expanded', 'true');
+  renderProjMenu();
+  setProjHl(Math.max(0, projShown.indexOf(state.filter)));
+  (els.projFind.hidden ? els.projItems : els.projFind).focus();
+}
+
+function closeProjMenu(refocus = true) {
+  if (els.projMenu.hidden) return;
+  const hadFocus = els.projMenu.contains(document.activeElement);
+  els.projMenu.hidden = true;
+  els.projMore.setAttribute('aria-expanded', 'false');
+  updateProjOverflow();
+  if (refocus && hadFocus) (els.projMore.hidden ? els.list : els.projMore).focus();
+}
+
+function pickProj(p) {
+  closeProjMenu();
+  setFilter(p);
+}
+
+els.projMore.addEventListener('click', () => (els.projMenu.hidden ? openProjMenu() : closeProjMenu()));
+els.projFind.addEventListener('input', () => {
+  projHl = 0;
+  renderProjMenu();
+});
+// 下拉里的按键自己处理，不让它们落到列表 / 笔记的全局快捷键上
+els.projMenu.addEventListener('keydown', (e) => {
+  e.stopPropagation();
+  if (e.isComposing) return;
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    e.preventDefault();
+    if (projShown.length) setProjHl((projHl + (e.key === 'ArrowDown' ? 1 : -1) + projShown.length) % projShown.length);
+  } else if (e.key === 'Enter') {
+    e.preventDefault();
+    if (projShown.length) pickProj(projShown[projHl]);
+  } else if (e.key === 'Escape') {
+    e.preventDefault();
+    closeProjMenu();
+  } else if (e.key === 'Tab') {
+    closeProjMenu(false);
+  }
+});
+// 点下拉以外的地方收起
+document.addEventListener('mousedown', (e) => {
+  if (!els.projMenu.hidden && !els.projMenu.contains(e.target) && !els.projMore.contains(e.target)) closeProjMenu(false);
+}, true);
 
 // 任务下方小字里的 +项目：点击只看该项目（当前筛选的项目不重复显示）
 function projectTags(t) {
