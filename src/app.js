@@ -568,6 +568,16 @@ function deleteBtn(scope, t) {
   return btn;
 }
 
+// 移到归档：笔记和文件跟着走，ID 不变（链接照样能用）
+function archiveBtn(scope, t) {
+  const btn = actionBtn(tr('archiveTitle'), 'archive');
+  btn.addEventListener('click', () => {
+    closeCardOf(scope, t);
+    tryRun(() => invoke('archive_task', { scope, ...ident(t) }), tr('archived'));
+  });
+  return btn;
+}
+
 function metaEl(t, withCompleted) {
   const meta = document.createElement('div');
   meta.className = 'meta';
@@ -624,7 +634,9 @@ function recordMeta(t) {
     const wrap = document.createElement('span');
     wrap.className = 'projs';
     for (const uid of t.tasks) {
-      const task = state.tasks.find((x) => x.uid === uid) || state.done.find((x) => x.uid === uid);
+      // 关联的任务可能已被移到归档（ID 不变）
+      const task = state.tasks.find((x) => x.uid === uid) || state.done.find((x) => x.uid === uid)
+        || state.records.find((x) => x.uid === uid);
       const ref = document.createElement('span');
       ref.className = task ? 'proj task-ref' : 'task-ref gone';
       const label = task ? displayText(task) : `#${uid}`;
@@ -750,6 +762,7 @@ function renderTask(t) {
   row.appendChild(body);
 
   if (t.has_note) row.appendChild(noteMark(t));
+  row.appendChild(archiveBtn('todo', t));
   row.appendChild(deleteBtn('todo', t));
   onRowClick(row, 'todo', t);
 
@@ -813,6 +826,7 @@ function renderDone(t) {
     tryRun(() => invoke('restore_task', ident(t)), tr('restored'));
   });
   row.appendChild(restore);
+  row.appendChild(archiveBtn('done', t));
   row.appendChild(deleteBtn('done', t));
   onRowClick(row, 'done', t);
   return row;

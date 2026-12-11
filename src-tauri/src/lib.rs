@@ -1284,6 +1284,30 @@ fn delete_record_at(dir: &Path, id: usize) -> R<Option<String>> {
     Ok(key)
 }
 
+/// 把待办（`done = false`）或已完成（`done = true`）任务移到归档：ID、标题和笔记（正文与文件原地不动）都保留，
+/// 链接照样能用；归档时间记为创建时间，进行中 / 用时 / 完成时间不再保留。返回新的归档
+fn archive_task_at(dir: &Path, done: bool, id: usize) -> R<Record> {
+    let path = dir.join(if done { DONE_FILE } else { TODO_FILE });
+    let mut lines = read_lines(&path);
+    if id >= lines.len() {
+        return Err(NOT_FOUND.into());
+    }
+    let line = lines.remove(id);
+    let l = if done { parse_active_line(&split_done_line(&line).1) } else { parse_active_line(&line) };
+    let uid = l.uid.unwrap_or_else(|| new_task_id(&task_ids(dir)));
+    let rec = ActiveLine {
+        text: l.text,
+        uid: Some(uid.clone()),
+        created: Some(now_ts()),
+        note: l.note,
+        ..ActiveLine::default()
+    };
+    // 先写归档再删任务行：中途失败最多多出一条，不会丢
+    append_line(&dir.join(RECORDS_FILE), &record_line(&rec, &[]))?;
+    write_lines(&path, &lines)?;
+    load_records(dir).into_iter().find(|r| r.uid == uid).ok_or_else(|| RECORD_NOT_FOUND.into())
+}
+
 /// 归档的笔记编号；手工编辑丢了 `note:` 时补一个
 fn record_note_key_at(dir: &Path, id: usize) -> R<String> {
     let path = dir.join(RECORDS_FILE);
@@ -1461,6 +1485,19 @@ fn clear_done(app: AppHandle, state: State<AppData>, project: Option<String>) ->
         notify_note_deleted(&app, &key);
     }
     Ok(())
+}
+
+/// 把任务移到归档；`scope` 为 `todo` 或 `done`，`created` + `text` 用来确认是同一个任务
+#[tauri::command]
+fn archive_task(state: State<AppData>, scope: String, id: usize, created: String, text: String) -> R<Record> {
+    let done = match scope.as_str() {
+        "todo" => false,
+        "done" => true,
+        _ => return Err("参数无效".into()),
+    };
+    let _g = guard(&state)?;
+    let id = locate(&state.dir, done, id, &created, &text)?;
+    archive_task_at(&state.dir, done, id)
 }
 
 #[tauri::command]
@@ -2265,6 +2302,7 @@ pub fn run() {
             restore_task,
             delete_done,
             clear_done,
+            archive_task,
             list_records,
             add_record,
             rename_record,
@@ -2697,6 +2735,34 @@ mod tests {
         assert_eq!(delete_record_at(&dir, 0).unwrap(), Some(key.clone()));
         assert!(!notes_dir(&dir).join(format!("{key}.md")).exists());
         assert!(write_note_at(&dir, &key, "x", false, None).is_err(), "归档删了，笔记不再接受写入");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn archive_task_keeps_id_and_note() {
+        let dir = std::env::temp_dir().join(format!("tinytd-archive-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(TODO_FILE), "2026-12-01T09:00 留着\n2026-12-01T10:00 调研 +work id:aaaaaa doing:2026-12-01T11:00 note:abcd\n").unwrap();
+        fs::write(dir.join(DONE_FILE), "x 2026-12-02T10:00 2026-12-01T08:00 写周报 id:bbbbbb spent:30\n").unwrap();
+        fs::create_dir_all(notes_dir(&dir).join("abcd")).unwrap();
+        fs::write(notes_dir(&dir).join("abcd.md"), "结论 ![](abcd/a.png)\n").unwrap();
+        fs::write(notes_dir(&dir).join("abcd").join("a.png"), b"png").unwrap();
+
+        let r = archive_task_at(&dir, false, 1).unwrap();
+        assert_eq!((r.uid.as_str(), r.text.as_str(), r.note.as_deref()), ("aaaaaa", "调研 +work", Some("abcd")));
+        assert_eq!((r.has_note, r.projects.as_slice(), r.tasks.len()), (true, &["work".to_string()][..], 0));
+        assert_ne!(r.created, "2026-12-01T10:00", "创建时间记为归档时间");
+        assert_eq!(read_lines(&dir.join(TODO_FILE)), ["2026-12-01T09:00 留着"]);
+        assert!(notes_dir(&dir).join("abcd").join("a.png").is_file(), "文件原地保留");
+        assert!(write_note_at(&dir, "abcd", "续写", false, None).is_ok(), "笔记仍然有主");
+
+        // 已完成的也行；没有笔记就是一条空正文的归档
+        let r = archive_task_at(&dir, true, 0).unwrap();
+        assert_eq!((r.uid.as_str(), r.text.as_str(), r.note, r.has_note), ("bbbbbb", "写周报", None, false));
+        assert!(read_lines(&dir.join(DONE_FILE)).is_empty());
+        assert_eq!(load_records(&dir).iter().map(|r| r.uid.as_str()).collect::<Vec<_>>(), ["aaaaaa", "bbbbbb"]);
+        assert!(archive_task_at(&dir, true, 0).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 

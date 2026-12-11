@@ -501,6 +501,7 @@ const TOOL_NAMES: &[&str] = &[
     "complete_task",
     "restore_task",
     "delete_task",
+    "archive_task",
     "move_task",
     "read_note",
     "write_note",
@@ -579,6 +580,13 @@ fn tool_defs() -> Value {
             "description": "Permanently delete a to-do or completed task together with its note.",
             "inputSchema": obj(json!({ "id": id }), &["id"]),
             "annotations": write(false, true)
+        },
+        {
+            "name": "archive_task",
+            "title": "Move task to archive",
+            "description": "Move a to-do or completed task into the archive as a record, only when the user asks for it. It keeps the same id, its text as the title, and its note with files; the timer, time spent and completion time are dropped. Returns the record.",
+            "inputSchema": obj(json!({ "id": id }), &["id"]),
+            "annotations": write(false, false)
         },
         {
             "name": "move_task",
@@ -994,6 +1002,11 @@ fn run_tool(dir: &Path, name: &str, args: &Map<String, Value>) -> R<(Value, Effe
             let fx = Effects { changed: true, deleted: key.into_iter().collect(), ..Effects::default() };
             Ok((json!({ "deleted": id }), fx))
         }
+        "archive_task" => {
+            let (done, line, _) = find_any(dir, arg_str(args, "id")?)?;
+            let r = archive_task_at(dir, done, line)?;
+            Ok((json!({ "record": record_json(&r) }), changed()))
+        }
         "move_task" => {
             let t = find_todo(dir, arg_str(args, "id")?)?;
             let position = args
@@ -1403,6 +1416,15 @@ mod tests {
         assert_eq!(call(&ctx, "delete_task", json!({ "id": rid }))["isError"], true);
         ok(&ctx, "delete_task", json!({ "id": task }));
         assert_eq!(ok(&ctx, "list_records", json!({ "query": "idempotency" }))["records"][0]["id"], rid.as_str());
+
+        // 任务移到归档：同一个 ID，笔记跟着走
+        let t = ok(&ctx, "add_task", json!({ "text": "Spike +payments" }))["task"]["id"].as_str().unwrap().to_string();
+        ok(&ctx, "append_note", json!({ "id": t, "content": "Stripe works", "stamp": false }));
+        let moved = ok(&ctx, "archive_task", json!({ "id": format!("tinytd:{t}") }));
+        assert_eq!((moved["record"]["id"].as_str(), moved["record"]["title"].as_str()), (Some(t.as_str()), Some("Spike +payments")));
+        assert_eq!(ok(&ctx, "list_tasks", json!({}))["tasks"].as_array().unwrap().len(), 0);
+        assert!(ok(&ctx, "read_note", json!({ "id": t }))["note"].as_str().unwrap().contains("Stripe works"));
+        assert_eq!(call(&ctx, "archive_task", json!({ "id": rid }))["isError"], true, "归档不能再归档");
         let _ = fs::remove_dir_all(&ctx.dir);
     }
 
